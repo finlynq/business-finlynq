@@ -10,7 +10,7 @@ import { MAX_EVIDENCE_BYTES } from "@/modules/subledger/evidence-model";
 
 import Link from "next/link";
 import { resolveSettlementFunding, SETTLEMENT_METHOD_LABELS, type SettlementMethod } from "@/modules/subledger/settlement-funding";
-import { useMemo, useRef, useState, useTransition, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import type {
   SubledgerAccountOptionDto,
@@ -181,6 +181,12 @@ export function subledgerMutationErrorMessage(result: ApiError): string {
     failures ? "Invalid combinations: " + failures + "." : "",
     result.remediation ?? "",
   ].filter(Boolean).join(" ");
+}
+
+class SubledgerMutationError extends Error {
+  constructor(readonly details: ApiError) {
+    super(subledgerMutationErrorMessage(details));
+  }
 }
 
 function randomKey(prefix: string): string {
@@ -556,7 +562,7 @@ async function mutate<T = void>(url: string, method: "POST" | "PATCH", body: unk
     body: JSON.stringify(body),
   });
   const result = await response.json().catch(() => ({})) as ApiError;
-  if (!response.ok) throw new Error(subledgerMutationErrorMessage(result));
+  if (!response.ok) throw new SubledgerMutationError(result);
   return result as T;
 }
 
@@ -839,8 +845,10 @@ function FxRateSuggestionSelect({
 
 export function ArApWorkspace({
   workspace,
+  initialTaxReview,
 }: Readonly<{
   workspace: SubledgerWorkspaceDto;
+  initialTaxReview?: Readonly<{ document: SubledgerWorkspaceDocumentDto; lineNumber: number }>;
 }>) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
@@ -851,8 +859,9 @@ export function ArApWorkspace({
     requestAnimationFrame(() => { if (panelOpener.current?.isConnected) panelOpener.current.focus(); });
   }
   const [busy, setBusy] = useState(false);
-  const [composer, setComposer] = useState<"DOCUMENT" | "SETTLEMENT" | null>(null);
-  const [documentDraft, setDocumentDraft] = useState<BusinessDraft>(() => defaultDocumentDraft(workspace));
+  const [composer, setComposer] = useState<"DOCUMENT" | "SETTLEMENT" | null>(initialTaxReview ? "DOCUMENT" : null);
+  const [documentDraft, setDocumentDraft] = useState<BusinessDraft>(() => defaultDocumentDraft(workspace, initialTaxReview?.document));
+  const [draftSaveError, setDraftSaveError] = useState<Readonly<{ message: string; lineNumber?: number; accessDenied: boolean }> | null>(null);
   const draftRequest = useRef<{ fingerprint: string; key: string } | null>(null);
   const [settlementDraft, setSettlementDraft] = useState<SettlementDraft>(() => defaultSettlementDraft(workspace));
   const [voidDraft, setVoidDraft] = useState<VoidDraft | null>(null);
@@ -863,6 +872,11 @@ export function ArApWorkspace({
     search: "", entityCode: "", status: "", currency: "", dateFrom: "", dateTo: "", due: "ALL",
   }));
   const base = apiBase(workspace);
+  const initialTaxReviewLine = initialTaxReview?.lineNumber;
+  const canReviewSourceTax = workspace.sourceTaxReview?.canReview ?? false;
+  useEffect(() => {
+    if (initialTaxReviewLine) focusPanel(`source-tax-review-${initialTaxReviewLine}`);
+  }, [initialTaxReviewLine]);
 
   const documentEntity = currentEntity(workspace, documentDraft.legalEntityId);
   const editingDocument = workspace.documents.find((document) => document.sourceNumber === documentDraft.sourceNumber
@@ -947,6 +961,7 @@ export function ArApWorkspace({
   function openDocument(document?: SubledgerWorkspaceDocumentDto, credit = false): void {
     rememberOpener();
     draftRequest.current = null;
+    setDraftSaveError(null);
     setDocumentDraft({ ...defaultDocumentDraft(workspace, document), ...(credit ? { kind: "SUPPLIER_CREDIT_NOTE" as const } : {}) });
     setComposer("DOCUMENT");
     setVoidDraft(null);
@@ -1097,6 +1112,7 @@ export function ArApWorkspace({
     event.preventDefault();
     if (!documentEntity || !documentParty) return setError(`Select an active ${counterpartyLabel} account`);
     setError(null);
+    setDraftSaveError(null);
     setMessage(null);
     setBusy(true);
     const tax = documentEntity.tax;
@@ -1163,7 +1179,10 @@ export function ArApWorkspace({
         documentDraft.editingVersion ? "PATCH" : "POST", { ...command, idempotencyKey: draftRequest.current.key });
       finish(`${draftLabel[0]?.toUpperCase()}${draftLabel.slice(1)} draft ${documentDraft.editingVersion ? "updated" : "created"}.`);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : `Unable to save the ${draftLabel}`);
+      const message = cause instanceof Error ? cause.message : `Unable to save the ${draftLabel}`;
+      setError(message);
+      setDraftSaveError({ message, lineNumber: cause instanceof SubledgerMutationError ? cause.details.lineNumber : undefined,
+        accessDenied: cause instanceof SubledgerMutationError && cause.details.code === "SOURCE_TAX_AUTHORIZATION_REQUIRED" });
     } finally {
       setBusy(false);
     }
@@ -1439,6 +1458,14 @@ export function ArApWorkspace({
             <button className="secondary-button compact-button" type="button" onClick={closePanel}>Cancel</button>
           </div>
           <form className="journal-form subledger-form" onSubmit={(event) => { void saveDocument(event); }}>
+            {editingDocument && documentDraft.lines.some((line) => line.sourceTaxOverrideEnabled)
+              && (editingDocument.snapshot.kind === "SUPPLIER_BILL" || editingDocument.snapshot.kind === "SALES_INVOICE"
+                || editingDocument.snapshot.kind === "SUPPLIER_CREDIT_NOTE") && <div className="source-tax-original">
+                <p>Saved draft totals · Net {displayExactMoney(editingDocument.snapshot.currency, editingDocument.snapshot.subtotal)}
+                  {" · Tax "}{displayExactMoney(editingDocument.snapshot.currency, editingDocument.snapshot.taxTotal)}
+                  {" · Gross "}{displayExactMoney(editingDocument.snapshot.currency, editingDocument.snapshot.grossTotal)}</p>
+                <SourceAttachments attachments={editingDocument.attachments} />
+              </div>}
             <div className="form-grid form-grid-three">
               {documentDraft.kind === "SUPPLIER_CREDIT_NOTE" && <label className="field"><span>Original bill (optional)</span>
                 <select value={documentDraft.originalInvoiceSourceDocumentId} onChange={(event) => setDocumentDraft((draft) => ({ ...draft, originalInvoiceSourceDocumentId: event.target.value }))}>
@@ -1635,7 +1662,7 @@ export function ArApWorkspace({
                     <small>Optional line-specific invoice, exemption, resale, or marketplace evidence reference.</small>
                   </label>
                   {workspace.ownerModule === "payables" && <>
-                    <label className="full-field checkbox-field">
+                    <label className="full-field checkbox-field source-tax-toggle">
                       <input type="checkbox" checked={line.sourceTaxRoundingEnabled} onChange={(event) => {
                         const checked = event.target.checked;
                         if (checked && canUseInvoiceRounding) {
@@ -1650,7 +1677,7 @@ export function ArApWorkspace({
                       <small>{invoiceRounding ? "Up to CAD $0.10 in total absolute adjustments for this bill. The original invoice must be attached."
                         : "Existing rounding review requires tax-review permission and allows one currency minor unit per line."}</small>
                     </label>
-                    {line.sourceTaxRoundingEnabled && <div className="full-field form-grid form-grid-three">
+                    {line.sourceTaxRoundingEnabled && <div className="source-tax-fields">
                       <label><span>Printed line tax amount</span><input inputMode="decimal" value={line.sourceTaxAmount} onChange={(event) => updateLine(line.key, { sourceTaxAmount: event.target.value, sourceTaxRoundingReviewed: false })} required /></label>
                       {invoiceRounding && <>
                         <label><span>Printed tax rate %</span><input inputMode="decimal" value={line.sourceTaxRatePercent} onChange={(event) => updateLine(line.key, { sourceTaxRatePercent: event.target.value })} required /></label>
@@ -1661,7 +1688,7 @@ export function ArApWorkspace({
                       <label className="checkbox-field"><input type="checkbox" required={Boolean(invoiceRounding)} checked={line.sourceTaxRoundingReviewed} onChange={(event) => updateLine(line.key, { sourceTaxRoundingReviewed: event.target.checked })} /><span>I verified the original invoice and this rounding difference.</span></label>
                     </div>}
                   </>}
-                  <label className="full-field checkbox-field">
+                  <label className="full-field checkbox-field source-tax-toggle">
                     <input
                       type="checkbox"
                       checked={line.sourceTaxOverrideEnabled}
@@ -1675,7 +1702,7 @@ export function ArApWorkspace({
                     <small>Controlled override. Drafts remain blocked from posting until an authorized recoverability treatment is selected.</small>
                   </label>
                   {line.sourceTaxOverrideEnabled && (
-                    <div className="full-field form-grid form-grid-three">
+                    <div className="source-tax-fields">
                       <label><span>Source tax rate %</span><input inputMode="decimal" value={line.sourceTaxRatePercent} onChange={(event) => updateLine(line.key, { sourceTaxRatePercent: event.target.value })} required /></label>
                       <label><span>Source tax amount</span><input inputMode="decimal" value={line.sourceTaxAmount} onChange={(event) => updateLine(line.key, { sourceTaxAmount: event.target.value })} required /></label>
                       <label><span>Jurisdiction</span><input value={line.sourceTaxJurisdiction} onChange={(event) => updateLine(line.key, { sourceTaxJurisdiction: event.target.value.toUpperCase() })} placeholder="CA-NB" required /></label>
@@ -1685,15 +1712,29 @@ export function ArApWorkspace({
                       <label><span>Effective to</span><input type="date" value={line.sourceTaxEffectiveTo} onChange={(event) => updateLine(line.key, { sourceTaxEffectiveTo: event.target.value })} /></label>
                       <label className="full-field"><span>Override reason</span><input value={line.sourceTaxReason} onChange={(event) => updateLine(line.key, { sourceTaxReason: event.target.value })} minLength={8} maxLength={500} required /></label>
                       <label className="full-field"><span>Source evidence reference</span><input value={line.sourceTaxEvidenceReference} onChange={(event) => updateLine(line.key, { sourceTaxEvidenceReference: event.target.value })} maxLength={200} required /></label>
-                      <label className="full-field">
-                        <span>Authorized posting treatment</span>
-                        <select value={line.sourceTaxReviewedTreatment} onChange={(event) => updateLine(line.key, { sourceTaxReviewedTreatment: event.target.value as DocumentLineDraft["sourceTaxReviewedTreatment"] })}>
+                      <div className="source-tax-treatment" id={`source-tax-review-${index + 1}`} tabIndex={-1}>
+                        <label className="full-field">
+                          <span>Authorized posting treatment</span>
+                          <select disabled={!canReviewSourceTax || draftSaveError?.accessDenied === true}
+                            aria-describedby={`source-tax-status-${index + 1}`}
+                            value={line.sourceTaxReviewedTreatment} onChange={(event) => updateLine(line.key, { sourceTaxReviewedTreatment: event.target.value as DocumentLineDraft["sourceTaxReviewedTreatment"] })}>
                           <option value="">Pending review — save draft only</option>
                           {workspace.ownerModule === "receivables"
                             ? <option value="OUTPUT_PAYABLE">Output tax payable</option>
                             : <><option value="FULLY_RECOVERABLE">Fully recoverable</option><option value="PARTIALLY_RECOVERABLE">Partially recoverable</option><option value="NONRECOVERABLE">Nonrecoverable</option></>}
-                        </select>
-                      </label>
+                          </select>
+                        </label>
+                        <p id={`source-tax-status-${index + 1}`} className="form-footnote">
+                          {line.sourceTaxReviewedTreatment ? "Treatment selected. Save draft to record it." : "Pending review. Saving the pending draft leaves it available for an authorized reviewer."}
+                        </p>
+                        {(!canReviewSourceTax || draftSaveError?.accessDenied) && workspace.sourceTaxReview && <p className="form-footnote">
+                          The active role {workspace.sourceTaxReview.roleLabel} in {workspace.sourceTaxReview.organizationName} needs source-tax review access to save an authorized treatment.
+                          {" "}Ask an organization owner to check <Link href="/app/settings#member-access-title">Members &amp; fixed roles</Link>, or share the bill number with an authorized reviewer.
+                        </p>}
+                        {draftSaveError && (draftSaveError.lineNumber === undefined || draftSaveError.lineNumber === index + 1) && (
+                          <p className="validation-message validation-error" role="alert">{draftSaveError.message}</p>
+                        )}
+                      </div>
                       <label className="full-field"><span>Amount-adjustment reason (only if source amount differs from rate × net)</span><input value={line.sourceTaxAdjustmentReason} onChange={(event) => updateLine(line.key, { sourceTaxAdjustmentReason: event.target.value })} maxLength={500} /></label>
                       <label className="full-field"><span>Amount-adjustment evidence</span><input value={line.sourceTaxAdjustmentEvidenceReference} onChange={(event) => updateLine(line.key, { sourceTaxAdjustmentEvidenceReference: event.target.value })} maxLength={200} /></label>
                     </div>
@@ -1703,7 +1744,7 @@ export function ArApWorkspace({
               ))}
             </div>
 
-            {invoiceRounding && <fieldset className="form-grid form-grid-three">
+            {invoiceRounding && <fieldset className="source-tax-fields">
               <legend>Original invoice for tax rounding</legend>
               {([
                 ["netAmount", "Printed invoice net"],
