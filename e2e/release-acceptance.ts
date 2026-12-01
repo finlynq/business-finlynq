@@ -50,6 +50,7 @@ export async function installReleaseAcceptanceRoute(context: BrowserContext): Pr
 
 type GetOptions = NonNullable<Parameters<APIRequestContext["get"]>[1]>;
 type PostOptions = NonNullable<Parameters<APIRequestContext["post"]>[1]>;
+type PatchOptions = NonNullable<Parameters<APIRequestContext["patch"]>[1]>;
 type DeleteOptions = NonNullable<Parameters<APIRequestContext["delete"]>[1]>;
 
 export function releaseGet(
@@ -72,6 +73,18 @@ export function releasePost(
   options: PostOptions = {},
 ): Promise<APIResponse> {
   return request.post(sameOriginTarget(target).href, {
+    ...options,
+    headers: scopedHeaders(options.headers, true),
+    maxRedirects: 0,
+  });
+}
+
+export function releasePatch(
+  request: APIRequestContext,
+  target: string,
+  options: PatchOptions = {},
+): Promise<APIResponse> {
+  return request.patch(sameOriginTarget(target).href, {
     ...options,
     headers: scopedHeaders(options.headers, true),
     maxRedirects: 0,
