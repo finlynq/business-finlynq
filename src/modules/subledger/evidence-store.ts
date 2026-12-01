@@ -6,6 +6,22 @@ import { loadOrganizationKeyVersion } from "@/security/organization-key-store";
 import { decryptField, parseEncryptedField } from "@/security/organization-encryption";
 import type { SubledgerOwnerModule } from "./document-model";
 import type { DocumentEvidenceMetadata, EvidenceMetadata, EvidenceReference } from "./evidence-model";
+import { BusinessDocumentValidationError } from "./validation-errors";
+
+export async function assertSourceTaxRoundingEvidence(client: PoolClient, organizationId: string,
+  assetId: string, evidence: readonly EvidenceReference[]): Promise<void> {
+  if (evidence.some((ref) => ref.assetId === assetId && ref.purpose === "INVOICE")) {
+    const result = await client.query(
+      `SELECT id FROM document_evidence_assets
+       WHERE organization_id = $1 AND owner_module = 'payables' AND id = $2
+         AND mime_type IN ('application/pdf', 'image/png', 'image/jpeg')
+         AND scanned_at IS NOT NULL AND scanner_version <> ''`,
+      [organizationId, assetId],
+    );
+    if (result.rows.length) return;
+  }
+  throw new BusinessDocumentValidationError("SOURCE_TAX_ROUNDING_REVIEW_REQUIRED", "Attach the original scanned supplier invoice to use invoice rounding.");
+}
 
 export type EvidenceRow = {
   id: string; organization_id: string; owner_module: SubledgerOwnerModule;

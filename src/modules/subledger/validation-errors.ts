@@ -62,7 +62,7 @@ const BUSINESS_DOCUMENT_REMEDIATION: Readonly<Record<BusinessDocumentValidationC
   ZERO_GROSS_UNSUPPORTED:
     "For a verified zero-amount invoice with no new payable, use the document inbox REVIEWED_NO_ACCOUNTING action with the original metadata and a review reason. FinLynQ does not create zero-gross AR/AP open items.",
   SOURCE_TAX_ROUNDING_REVIEW_REQUIRED:
-    "Verify source evidence and tax treatment. Use sourceTaxRounding only for a supported supplier-line difference of at most one currency minor unit; larger discrepancies need a separately reviewed sourceTaxOverride. Do not change invoice net amounts or invent line splits.",
+    "Verify the original invoice totals and tax treatment. CAD invoice rounding allows a cumulative absolute adjustment of up to CAD 0.10 with linked evidence. Other differences need the applicable tax review. Preserve the original invoice amounts.",
 };
 
 export class BusinessDocumentValidationError extends Error {

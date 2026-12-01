@@ -510,8 +510,7 @@ test("payment filters follow partial payments, full payment and reversal", async
   await revokeDemoSession(page);
 });
 
-test("supplier invoice rounding preserves reviewed totals through posting and replay", async ({ page }) => {
-  test.skip(process.env.E2E_SOURCE_TAX_REVIEW_ENABLED !== "true", "Requires an authorized synthetic tax reviewer; the public demo accountant has no tax override grant.");
+test("the demo accountant can issue evidenced CAD invoice rounding and replay it", async ({ page }) => {
   const billNumber = `BILL-E2E-ROUND-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
   await openDemo(page, "/app/payables/bills");
   await page.getByRole("button", { name: /New bill/ }).click();
@@ -519,23 +518,28 @@ test("supplier invoice rounding preserves reviewed totals through posting and re
   await page.locator("#subledger-composer").getByLabel("Description", { exact: true }).first().fill("Verified supplier rounding regression");
   const charge = page.getByRole("group", { name: "Line 1" });
   await charge.getByLabel("Description").fill("Original subscription charge");
-  await charge.getByLabel("Net amount").fill("85.00");
-  await page.getByRole("button", { name: /Add line/ }).click();
-  const credit = page.getByRole("group", { name: "Line 2" });
-  await credit.getByLabel("Description").fill("Original cancellation credit");
-  await credit.getByLabel("Line type").selectOption("ADJUSTMENT");
-  await credit.getByLabel("Net amount").fill("-33.87");
-  await credit.getByLabel("Match verified invoice tax rounding").check();
-  await credit.getByLabel("Printed line tax amount").fill("-4.41");
-  await credit.getByLabel("Rounding evidence reference").fill(billNumber);
-  await credit.getByLabel("Rounding review reason").fill("Verified the original cancellation tax on the supplier invoice");
-  await credit.getByLabel("I verified the original invoice and this rounding difference.").check();
+  await charge.getByLabel("Net amount").fill("68.40");
+  await charge.getByLabel("Match verified invoice tax rounding").check();
+  await charge.getByLabel("Printed line tax amount").fill("8.88");
+  await charge.getByLabel("Printed tax rate %").fill("13");
+  await charge.getByLabel("Rounding evidence reference").fill(billNumber);
+  await charge.getByLabel("Rounding reason").fill("Verified the original subscription invoice tax");
+  await charge.getByLabel("I verified the original invoice and this rounding difference.").check();
+  await page.getByLabel("Printed invoice net").fill("68.40");
+  await page.getByLabel("Printed invoice tax").fill("8.88");
+  await page.getByLabel("Printed invoice gross").fill("77.28");
+  await page.getByLabel("Upload original invoice").setInputFiles({
+    name: `${billNumber}.pdf`, mimeType: "application/pdf",
+    buffer: Buffer.from("%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n% CAD net 68.40, HST 8.88, total 77.28\n%%EOF"),
+  });
   const savedResponse = page.waitForResponse((response) => response.url().endsWith("/api/payables/bills") && response.request().method() === "POST");
   await page.getByRole("button", { name: "Save draft" }).click();
   const saved = await savedResponse;
   expect(saved.status(), await saved.text()).toBe(201);
   const created = await saved.json();
-  expect(created.document.snapshot).toMatchObject({ subtotal: "51.13", taxTotal: "6.64", grossTotal: "57.77" });
+  expect(created.document.snapshot).toMatchObject({ subtotal: "68.40", taxTotal: "8.88", grossTotal: "77.28",
+    evidence: [expect.objectContaining({ purpose: "INVOICE" })],
+  });
   const headers = await evidenceRequestHeaders(page);
   const replay = await releasePost(page.request, "/api/payables/bills", { headers, data: saved.request().postDataJSON() });
   expect(replay.status()).toBe(200);
@@ -547,7 +551,7 @@ test("supplier invoice rounding preserves reviewed totals through posting and re
   const issued = await issuedResponse;
   expect(issued.status(), await issued.text()).toBe(201);
   await expect(bill).toContainText("POSTED");
-  await expect(bill).toContainText("CAD 57.77");
+  await expect(bill).toContainText("CAD 77.28");
   await expect(bill).toContainText("Open");
   const issueReplay = await releasePost(page.request, "/api/payables/bills/issue", { headers, data: issued.request().postDataJSON() });
   expect(issueReplay.status()).toBe(200);
@@ -556,8 +560,8 @@ test("supplier invoice rounding preserves reviewed totals through posting and re
     data: { ...issued.request().postDataJSON(), idempotencyKey: crypto.randomUUID() } });
   expect(stale.status()).toBe(409);
   await bill.getByRole("button", { name: "View details", exact: true }).click();
-  await expect(page.getByText("Original cancellation credit", { exact: true })).toBeVisible();
-  await expect(page.getByText(/Automatic 13%.*4.40.*Source override 13%.*4.41/)).toBeVisible();
+  await expect(page.getByText("Original subscription charge", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Automatic 13%.*8.89.*Source override 13%.*8.88/)).toBeVisible();
   await revokeDemoSession(page);
 });
 

@@ -1,6 +1,10 @@
 # Supplier invoice rounding and reviewed zero invoices
 
-Supplier bills accept `lines[].tax.sourceTaxRounding` with the original signed `amount`, `evidenceReference`, review `reason`, and explicit `reviewed: true`. UI users select **Match verified invoice tax rounding** on the affected line. The existing `tax.determinations.override` permission is required for creating, editing, or issuing the bill. A pending review can be saved but cannot be posted.
+For a CAD supplier bill, an authorized payables user can select **Match verified invoice tax rounding** on affected lines and attach the original invoice. Enter the printed net, tax and gross totals, and confirm each affected line against the original. The sum of absolute tax adjustments across the bill may be at most CAD $0.10. The server validates the original totals, tax rate and jurisdiction and preserves the engine's tax treatment and recovery split. Posting rechecks the policy, original evidence and normal posting permissions.
+
+For MCP or API calls, supply `sourceTaxRoundingInvoice` with `netAmount`, `taxAmount`, `grossAmount`, and the scanned invoice `evidenceAssetId`. Inbox `CREATE_DRAFT` supplies the asset ID from the claimed original, so omit it from the request. Each affected line uses `tax.sourceTaxRounding` with its original signed `amount`, `evidenceReference`, `reason`, `reviewed: true`, and `invoiceLine` containing the printed `ratePercent` and `jurisdiction`.
+
+The existing per-line reviewed rounding path still accepts one currency minor unit and requires `tax.determinations.override`. Use the source-tax review workflow for larger or unsupported differences and changes to tax treatment.
 
 The source amount may differ from the automated tax by at most one minor unit of the invoice currency per line. Original net amounts, tax jurisdiction/rates, component account mappings, and recovery proportions remain intact. The snapshot records the automated amount, original source tax, exact difference, evidence, reason, and review state. Larger differences require the existing separately reviewed source-tax override; they cannot use this rounding path. For example, CAD 85.00 with 11.05 tax and a -33.87 cancellation with printed -4.41 tax produce net 51.13, tax 6.64, and payable 57.77. Draft evidence checks, posting, journal tax lines, and open items use those same totals.
 

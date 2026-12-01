@@ -5,6 +5,8 @@ import { SupplierCreditApplicationPanel } from "./supplier-credit-application.cl
 import { SourceAttachments } from "./source-attachments";
 import { subledgerPaymentStatus } from "@/modules/subledger/register-filter";
 import { CompactDisclosure } from "./compact-disclosure.client";
+import { browserFilePayload } from "./browser-file-payload";
+import { MAX_EVIDENCE_BYTES } from "@/modules/subledger/evidence-model";
 
 import Link from "next/link";
 import { resolveSettlementFunding, SETTLEMENT_METHOD_LABELS, type SettlementMethod } from "@/modules/subledger/settlement-funding";
@@ -98,6 +100,8 @@ type BusinessDraft = Readonly<{
   fxRoundingAccountCombinationId: string;
   description: string;
   lines: readonly DocumentLineDraft[];
+  sourceTaxRoundingInvoice?: NonNullable<BusinessDocumentSnapshot["sourceTaxRoundingInvoice"]>;
+  sourceTaxRoundingFile?: File;
 }>;
 
 type SettlementDraft = Readonly<{
@@ -282,11 +286,11 @@ export function businessDocumentLineDraftsFromSnapshot(
     sourceTaxOverrideEnabled: line.tax.sourceTaxOverride !== undefined,
     sourceTaxRoundingEnabled: line.tax.sourceTaxRounding !== undefined,
     sourceTaxRoundingReviewed: line.tax.sourceTaxRounding?.reviewed ?? false,
-    sourceTaxRatePercent: line.tax.sourceTaxOverride?.ratePercent ?? "",
+    sourceTaxRatePercent: line.tax.sourceTaxOverride?.ratePercent ?? line.tax.sourceTaxRounding?.invoiceLine?.ratePercent ?? "",
     sourceTaxAmount: snapshot.kind === "SUPPLIER_CREDIT_NOTE"
       ? (line.tax.sourceTaxOverride?.amount ?? line.tax.sourceTaxRounding?.amount ?? "").replace(/^-/, "")
       : line.tax.sourceTaxOverride?.amount ?? line.tax.sourceTaxRounding?.amount ?? "",
-    sourceTaxJurisdiction: line.tax.sourceTaxOverride?.jurisdiction ?? "",
+    sourceTaxJurisdiction: line.tax.sourceTaxOverride?.jurisdiction ?? line.tax.sourceTaxRounding?.invoiceLine?.jurisdiction ?? "",
     sourceTaxComponentKey: line.tax.sourceTaxOverride?.componentKey ?? "HST_SOURCE",
     sourceTaxEffectiveFrom: line.tax.sourceTaxOverride?.effectiveFrom ?? snapshot.documentDate,
     sourceTaxEffectiveTo: line.tax.sourceTaxOverride?.effectiveTo ?? "",
@@ -307,13 +311,18 @@ export function businessDocumentLineTaxMutationFields(
     | "sourceTaxAdjustmentReason" | "sourceTaxAdjustmentEvidenceReference"
   >,
   ownerModule: "receivables" | "payables",
+  useInvoiceRounding = false,
 ): Readonly<Record<string, unknown>> {
   return {
     ...(line.evidenceReference ? { evidenceReference: line.evidenceReference } : {}),
     ...(ownerModule === "payables" && line.recoverablePercent
       ? { recoverablePercent: line.recoverablePercent }
       : {}),
-    ...(line.sourceTaxRoundingEnabled ? { sourceTaxRounding: { amount: line.sourceTaxAmount, reason: line.sourceTaxReason, evidenceReference: line.sourceTaxEvidenceReference, reviewed: line.sourceTaxRoundingReviewed } } : {}),
+    ...(line.sourceTaxRoundingEnabled ? { sourceTaxRounding: {
+      amount: line.sourceTaxAmount, reason: line.sourceTaxReason, evidenceReference: line.sourceTaxEvidenceReference,
+      reviewed: line.sourceTaxRoundingReviewed,
+      ...(useInvoiceRounding ? { invoiceLine: { ratePercent: line.sourceTaxRatePercent, jurisdiction: line.sourceTaxJurisdiction } } : {}),
+    } } : {}),
     ...(line.sourceTaxOverrideEnabled ? {
       sourceTaxOverride: {
         ratePercent: line.sourceTaxRatePercent,
@@ -397,6 +406,7 @@ function defaultDocumentDraft(
       fxRoundingAccountCombinationId: snapshot.fxRoundingAccountCombinationId ?? "",
       description: snapshot.description,
       lines: businessDocumentLineDraftsFromSnapshot(snapshot),
+      sourceTaxRoundingInvoice: snapshot.sourceTaxRoundingInvoice,
     };
   }
 
@@ -538,7 +548,7 @@ function apiBase(workspace: SubledgerWorkspaceDto): Readonly<{
     : { business: "/api/payables/bills", settlement: "/api/payables/payments" };
 }
 
-async function mutate(url: string, method: "POST" | "PATCH", body: unknown): Promise<void> {
+async function mutate<T = void>(url: string, method: "POST" | "PATCH", body: unknown): Promise<T> {
   const response = await fetch(url, {
     method,
     credentials: "same-origin",
@@ -547,7 +557,10 @@ async function mutate(url: string, method: "POST" | "PATCH", body: unknown): Pro
   });
   const result = await response.json().catch(() => ({})) as ApiError;
   if (!response.ok) throw new Error(subledgerMutationErrorMessage(result));
+  return result as T;
 }
+
+const emptyInvoiceRounding = { evidenceAssetId: "", netAmount: "", taxAmount: "", grossAmount: "" };
 
 function focusPanel(id = "subledger-composer"): void {
   requestAnimationFrame(() => {
@@ -840,6 +853,7 @@ export function ArApWorkspace({
   const [busy, setBusy] = useState(false);
   const [composer, setComposer] = useState<"DOCUMENT" | "SETTLEMENT" | null>(null);
   const [documentDraft, setDocumentDraft] = useState<BusinessDraft>(() => defaultDocumentDraft(workspace));
+  const draftRequest = useRef<{ fingerprint: string; key: string } | null>(null);
   const [settlementDraft, setSettlementDraft] = useState<SettlementDraft>(() => defaultSettlementDraft(workspace));
   const [voidDraft, setVoidDraft] = useState<VoidDraft | null>(null);
   const [detailDocument, setDetailDocument] = useState<SubledgerWorkspaceDocumentDto | null>(null);
@@ -851,6 +865,13 @@ export function ArApWorkspace({
   const base = apiBase(workspace);
 
   const documentEntity = currentEntity(workspace, documentDraft.legalEntityId);
+  const editingDocument = workspace.documents.find((document) => document.sourceNumber === documentDraft.sourceNumber
+    && document.status === "DRAFT" && document.version === documentDraft.editingVersion
+    && document.snapshot.kind === documentDraft.kind);
+  const canUseInvoiceRounding = documentDraft.kind === "SUPPLIER_BILL" && documentDraft.currency === "CAD"
+    && documentEntity?.tax.destinationCountry === "CA";
+  const invoiceRounding = canUseInvoiceRounding && documentDraft.lines.some((line) => line.sourceTaxRoundingEnabled)
+    ? documentDraft.sourceTaxRoundingInvoice : undefined;
   const documentParty = currentParty(documentEntity, documentDraft.partyAccountId);
   const preserveFxEligible = businessDraftCanPreserveFx(workspace, documentDraft);
   const settlementEntity = currentEntity(workspace, settlementDraft.legalEntityId);
@@ -925,6 +946,7 @@ export function ArApWorkspace({
 
   function openDocument(document?: SubledgerWorkspaceDocumentDto, credit = false): void {
     rememberOpener();
+    draftRequest.current = null;
     setDocumentDraft({ ...defaultDocumentDraft(workspace, document), ...(credit ? { kind: "SUPPLIER_CREDIT_NOTE" as const } : {}) });
     setComposer("DOCUMENT");
     setVoidDraft(null);
@@ -1112,13 +1134,33 @@ export function ArApWorkspace({
           ...(tax.destinationCity ? { destinationCity: tax.destinationCity } : {}),
           ...(tax.locationCode ? { locationCode: tax.locationCode } : {}),
           ...(tax.registrationReference ? { registrationId: tax.registrationReference } : {}),
-          ...businessDocumentLineTaxMutationFields(line, workspace.ownerModule),
+          ...businessDocumentLineTaxMutationFields(line, workspace.ownerModule, Boolean(invoiceRounding)),
         },
       })),
-      idempotencyKey: globalThis.crypto.randomUUID(),
     };
     try {
-      await mutate(documentDraft.kind === "SUPPLIER_CREDIT_NOTE" ? "/api/payables/credits" : base.business, documentDraft.editingVersion ? "PATCH" : "POST", payload);
+      let invoiceEvidenceAssetId = invoiceRounding?.evidenceAssetId;
+      const invoiceFile = documentDraft.sourceTaxRoundingFile;
+      if (invoiceRounding && invoiceFile) {
+        if (!invoiceFile.size || invoiceFile.size > MAX_EVIDENCE_BYTES) throw new Error("Choose a non-empty invoice file up to 2 MiB.");
+        const extension = invoiceFile.name.toLowerCase().split(".").pop() ?? "";
+        const fallbackTypes: Record<string, string> = { pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg" };
+        const { asset } = await mutate<{ asset: { assetId: string } }>("/api/document-evidence", "POST", {
+          module: "payables", mimeType: invoiceFile.type || fallbackTypes[extension], ...await browserFilePayload(invoiceFile),
+        });
+        invoiceEvidenceAssetId = asset.assetId;
+      }
+      if (invoiceRounding && !invoiceEvidenceAssetId) throw new Error("Attach the original invoice before saving invoice rounding.");
+      const command = {
+        ...payload,
+        ...(invoiceRounding ? { sourceTaxRoundingInvoice: { ...invoiceRounding, evidenceAssetId: invoiceEvidenceAssetId } } : {}),
+      };
+      const fingerprint = JSON.stringify(command);
+      if (draftRequest.current?.fingerprint !== fingerprint) {
+        draftRequest.current = { fingerprint, key: globalThis.crypto.randomUUID() };
+      }
+      await mutate(documentDraft.kind === "SUPPLIER_CREDIT_NOTE" ? "/api/payables/credits" : base.business,
+        documentDraft.editingVersion ? "PATCH" : "POST", { ...command, idempotencyKey: draftRequest.current.key });
       finish(`${draftLabel[0]?.toUpperCase()}${draftLabel.slice(1)} draft ${documentDraft.editingVersion ? "updated" : "created"}.`);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : `Unable to save the ${draftLabel}`);
@@ -1593,12 +1635,30 @@ export function ArApWorkspace({
                     <small>Optional line-specific invoice, exemption, resale, or marketplace evidence reference.</small>
                   </label>
                   {workspace.ownerModule === "payables" && <>
-                    <label className="full-field checkbox-field"><input type="checkbox" checked={line.sourceTaxRoundingEnabled} onChange={(event) => updateLine(line.key, { sourceTaxRoundingEnabled: event.target.checked, sourceTaxOverrideEnabled: false, sourceTaxRoundingReviewed: false })} /><span>Match verified invoice tax rounding</span><small>Preserves the engine tax treatment and account mappings. Requires permission to review tax and original invoice evidence. Maximum difference: one currency minor unit per line.</small></label>
+                    <label className="full-field checkbox-field">
+                      <input type="checkbox" checked={line.sourceTaxRoundingEnabled} onChange={(event) => {
+                        const checked = event.target.checked;
+                        if (checked && canUseInvoiceRounding) {
+                          setDocumentDraft((draft) => ({ ...draft, sourceTaxRoundingInvoice: draft.sourceTaxRoundingInvoice ?? emptyInvoiceRounding }));
+                        }
+                        updateLine(line.key, {
+                          sourceTaxRoundingEnabled: checked, sourceTaxOverrideEnabled: false, sourceTaxRoundingReviewed: false,
+                          sourceTaxJurisdiction: line.sourceTaxJurisdiction || `${documentEntity.tax.destinationCountry}-${documentEntity.tax.destinationRegion}`,
+                        });
+                      }} />
+                      <span>Match verified invoice tax rounding</span>
+                      <small>{invoiceRounding ? "Up to CAD $0.10 in total absolute adjustments for this bill. The original invoice must be attached."
+                        : "Existing rounding review requires tax-review permission and allows one currency minor unit per line."}</small>
+                    </label>
                     {line.sourceTaxRoundingEnabled && <div className="full-field form-grid form-grid-three">
                       <label><span>Printed line tax amount</span><input inputMode="decimal" value={line.sourceTaxAmount} onChange={(event) => updateLine(line.key, { sourceTaxAmount: event.target.value, sourceTaxRoundingReviewed: false })} required /></label>
+                      {invoiceRounding && <>
+                        <label><span>Printed tax rate %</span><input inputMode="decimal" value={line.sourceTaxRatePercent} onChange={(event) => updateLine(line.key, { sourceTaxRatePercent: event.target.value })} required /></label>
+                        <label><span>Tax jurisdiction</span><input value={line.sourceTaxJurisdiction} onChange={(event) => updateLine(line.key, { sourceTaxJurisdiction: event.target.value.toUpperCase() })} required /></label>
+                      </>}
                       <label><span>Rounding evidence reference</span><input value={line.sourceTaxEvidenceReference} maxLength={200} onChange={(event) => updateLine(line.key, { sourceTaxEvidenceReference: event.target.value, sourceTaxRoundingReviewed: false })} required /></label>
-                      <label><span>Rounding review reason</span><input value={line.sourceTaxReason} minLength={8} maxLength={500} onChange={(event) => updateLine(line.key, { sourceTaxReason: event.target.value, sourceTaxRoundingReviewed: false })} required /></label>
-                      <label className="checkbox-field"><input type="checkbox" checked={line.sourceTaxRoundingReviewed} onChange={(event) => updateLine(line.key, { sourceTaxRoundingReviewed: event.target.checked })} /><span>I verified the original invoice and this rounding difference.</span></label>
+                      <label><span>Rounding reason</span><input value={line.sourceTaxReason} minLength={8} maxLength={500} onChange={(event) => updateLine(line.key, { sourceTaxReason: event.target.value, sourceTaxRoundingReviewed: false })} required /></label>
+                      <label className="checkbox-field"><input type="checkbox" required={Boolean(invoiceRounding)} checked={line.sourceTaxRoundingReviewed} onChange={(event) => updateLine(line.key, { sourceTaxRoundingReviewed: event.target.checked })} /><span>I verified the original invoice and this rounding difference.</span></label>
                     </div>}
                   </>}
                   <label className="full-field checkbox-field">
@@ -1642,6 +1702,38 @@ export function ArApWorkspace({
                 </fieldset>
               ))}
             </div>
+
+            {invoiceRounding && <fieldset className="form-grid form-grid-three">
+              <legend>Original invoice for tax rounding</legend>
+              {([
+                ["netAmount", "Printed invoice net"],
+                ["taxAmount", "Printed invoice tax"],
+                ["grossAmount", "Printed invoice gross"],
+              ] as const).map(([field, label]) => <label key={field}>
+                <span>{label}</span>
+                <input inputMode="decimal" value={invoiceRounding[field]} required onChange={(event) => {
+                  const value = event.target.value;
+                  setDocumentDraft((draft) => ({ ...draft, sourceTaxRoundingInvoice: { ...invoiceRounding, [field]: value } }));
+                }} />
+              </label>)}
+              {!!editingDocument?.attachments?.length && <label className="full-field">
+                <span>Use an attached invoice</span>
+                <select value={invoiceRounding.evidenceAssetId} onChange={(event) => {
+                  const evidenceAssetId = event.target.value;
+                  setDocumentDraft((draft) => ({ ...draft, sourceTaxRoundingInvoice: { ...invoiceRounding, evidenceAssetId } }));
+                }}>
+                  <option value="">Select an attachment</option>
+                  {editingDocument.attachments.map((attachment) => <option key={attachment.assetId} value={attachment.assetId}>{attachment.filename}</option>)}
+                </select>
+              </label>}
+              <label className="full-field"><span>Upload original invoice</span>
+                <input type="file" accept="application/pdf,image/png,image/jpeg,.pdf,.png,.jpg,.jpeg" onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  setDocumentDraft((draft) => ({ ...draft, sourceTaxRoundingFile: file }));
+                }} />
+                <small>PDF, PNG or JPEG, up to 2 MiB. A new file replaces the selected attachment for rounding evidence.</small>
+              </label>
+            </fieldset>}
 
             <div className="form-grid form-grid-three">
               <AccountSelect label={workspace.ownerModule === "receivables" ? "Tax payable account" : "Recoverable, expense, or use-tax payable account"} value={documentDraft.taxAccountCombinationId} accounts={documentEntity.taxAccounts} onChange={(value) => setDocumentDraft((draft) => ({ ...draft, taxAccountCombinationId: value }))} />
