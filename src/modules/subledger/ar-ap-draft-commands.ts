@@ -1,5 +1,5 @@
 import "server-only";
-import { loadDocumentEvidence } from "./evidence-store";
+import { assertSourceTaxRoundingEvidence, loadDocumentEvidence } from "./evidence-store";
 import type { PoolClient } from "pg";
 import { evidenceReferencesSchema, type EvidenceReference } from "./evidence-model";
 
@@ -16,6 +16,7 @@ import {
   createBusinessDocumentSchema,
   DOCUMENT_KIND_POLICY,
   editBusinessDocumentSchema,
+  type BusinessDocumentSnapshot,
 } from "./document-model";
 import { assertPermission, permissionForOwner, withoutContext } from "./ar-ap-access";
 import {
@@ -172,6 +173,18 @@ export async function createBusinessDocumentDraft(
   return withTenantTransaction(unparsedCommand.context, (client) => createBusinessDocumentDraftInTransaction(client, unparsedCommand));
 }
 
+async function withDraftEvidence(client: PoolClient, organizationId: string,
+  snapshot: BusinessDocumentSnapshot, evidence: readonly EvidenceReference[]): Promise<BusinessDocumentSnapshot> {
+  const invoice = snapshot.sourceTaxRoundingInvoice;
+  if (!invoice) return evidence.length ? { ...snapshot, evidence: [...evidence] } : snapshot;
+  const refs = evidenceReferencesSchema.parse([
+    ...evidence.filter((ref) => ref.assetId !== invoice.evidenceAssetId),
+    { assetId: invoice.evidenceAssetId, purpose: "INVOICE" },
+  ]);
+  await assertSourceTaxRoundingEvidence(client, organizationId, invoice.evidenceAssetId, refs);
+  return { ...snapshot, evidence: refs };
+}
+
 /** Shared with inbox completion so draft creation and evidence linking commit together. */
 export async function createBusinessDocumentDraftInTransaction(
   client: PoolClient,
@@ -191,7 +204,7 @@ export async function createBusinessDocumentDraftInTransaction(
   const fingerprints = fingerprint ? { current: fingerprint, legacy: fingerprint } : subledgerCommandFingerprints(policy.ownerModule, "draft-create", command);
   await assertWritableOrganization(client, unparsedCommand.context);
   await assertPermission(client, unparsedCommand.context, permissionForOwner(policy.ownerModule, "manage"));
-  if (draftRequiresSourceTaxReviewPermission(command.lines)) {
+  if (draftRequiresSourceTaxReviewPermission(command.lines, Boolean(command.sourceTaxRoundingInvoice))) {
     await assertPermission(client, unparsedCommand.context, PERMISSIONS.overrideTaxDeterminations);
   }
   await acquireIdempotencyLock(client, unparsedCommand.context.organizationId, idempotencyKey);
@@ -237,10 +250,8 @@ export async function createBusinessDocumentDraftInTransaction(
     asOfDate: command.accountingDate,
     explicitFx: suppliedFx,
   });
-  const snapshot = {
-    ...buildBusinessDocumentSnapshot({ ...unresolvedDocumentInput, fx }, setup.functional_currency),
-    ...(refs.length ? { evidence: refs } : {}),
-  };
+  const snapshot = await withDraftEvidence(client, unparsedCommand.context.organizationId,
+    buildBusinessDocumentSnapshot({ ...unresolvedDocumentInput, fx }, setup.functional_currency), refs);
   await validateDraftConfiguration(client, unparsedCommand.context, snapshot);
   const row = await appendSourceDocument(client, {
     context: unparsedCommand.context,
@@ -273,7 +284,7 @@ export async function editBusinessDocumentDraft(
   return withTenantTransaction(unparsedCommand.context, async (client) => {
     await assertWritableOrganization(client, unparsedCommand.context);
     await assertPermission(client, unparsedCommand.context, permissionForOwner(policy.ownerModule, "manage"));
-    if (draftRequiresSourceTaxReviewPermission(command.lines)) {
+    if (draftRequiresSourceTaxReviewPermission(command.lines, Boolean(command.sourceTaxRoundingInvoice))) {
       await assertPermission(client, unparsedCommand.context, PERMISSIONS.overrideTaxDeterminations);
     }
     await acquireIdempotencyLock(client, unparsedCommand.context.organizationId, idempotencyKey);
@@ -343,10 +354,9 @@ export async function editBusinessDocumentDraft(
           asOfDate: command.accountingDate,
           explicitFx: fxAction === "EXPLICIT" ? suppliedFx : undefined,
         });
-    const snapshot = {
-      ...buildBusinessDocumentSnapshot({ ...unresolvedDocumentInput, fx }, setup.functional_currency),
-      ...("evidence" in prior ? { evidence: prior.evidence } : {}),
-    };
+    const snapshot = await withDraftEvidence(client, unparsedCommand.context.organizationId,
+      buildBusinessDocumentSnapshot({ ...unresolvedDocumentInput, fx }, setup.functional_currency),
+      priorBusiness?.evidence ?? []);
     await validateDraftConfiguration(client, unparsedCommand.context, snapshot);
     const row = await appendSourceDocument(client, {
       context: unparsedCommand.context,

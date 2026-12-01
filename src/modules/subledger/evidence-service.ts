@@ -122,7 +122,12 @@ export async function changeEvidenceInTransaction(
       [unparsed.context.organizationId, policy.ownerModule, command.assetId]);
     if (!asset.rows[0]) throw new Error("Evidence asset is unavailable for this document");
     if (existing) throw new Error("Evidence is already attached; reuse the original idempotency key");
-  } else if (!existing) throw new Error("Evidence is not attached to this document version");
+  } else {
+    if (!existing) throw new Error("Evidence is not attached to this document version");
+    if (snapshot.sourceTaxRoundingInvoice?.evidenceAssetId === command.assetId) {
+      throw new Error("Edit the invoice rounding that uses this evidence before removing it.");
+    }
+  }
   const evidence = evidenceReferencesSchema.parse(operation === "attach"
     ? [...refs, { assetId: command.assetId, purpose: "purpose" in command ? command.purpose : undefined }]
     : refs.filter((ref) => ref.assetId !== command.assetId));

@@ -135,6 +135,7 @@ export type SubledgerWorkspaceDto = Readonly<{
   demoOnly: boolean;
   canRead: boolean;
   canManage: boolean;
+  sourceTaxReview?: Readonly<{ canReview: boolean; organizationName: string; roleLabel: string }>;
   canPost: boolean;
   canSettle: boolean;
   canVoid: boolean;
@@ -152,6 +153,7 @@ export type SubledgerWorkspaceDto = Readonly<{
 
 export type SubledgerRegisterRequest = Readonly<Partial<SubledgerRegisterFilter> & {
   page?: number;
+  reviewBill?: string;
 }>;
 
 type EntityRow = Readonly<{
@@ -346,6 +348,7 @@ export async function loadSubledgerWorkspace(
   preferredEntityId: string | null = null,
 ): Promise<SubledgerWorkspaceDto> {
   const { filter: registerFilter, page } = normalizeSubledgerRegisterRequest(registerRequest);
+  const reviewBill = ownerModule === "payables" && typeof registerRequest !== "string" ? registerRequest.reviewBill ?? "" : "";
   const normalizedSearch = registerFilter.search.toLocaleLowerCase();
   const policy = permissionsFor(ownerModule);
   const role = ownerModule === "receivables" ? "CUSTOMER" : "SUPPLIER";
@@ -371,6 +374,11 @@ export async function loadSubledgerWorkspace(
       organizationId: principal.organizationId,
       actorId: principal.userId,
       permission: policy.manage,
+    });
+    const canReviewSourceTax = canManage && await actorHasActivePermission(client, {
+      organizationId: principal.organizationId,
+      actorId: principal.userId,
+      permission: PERMISSIONS.overrideTaxDeterminations,
     });
     const canPost = canRead && writable && await actorHasActivePermission(client, {
       organizationId: principal.organizationId,
@@ -643,6 +651,8 @@ export async function loadSubledgerWorkspace(
              AND (($15 = 'OPEN' AND balance.open_transaction_amount > 0)
                OR ($15 = 'PAID' AND balance.open_transaction_amount = 0))
            ))
+           AND ($16 = '' OR (current.source_type = 'payables.supplier-bill'
+             AND current.status = 'DRAFT' AND current.source_number = $16))
            AND NOT EXISTS (
              SELECT 1 FROM source_documents newer
              WHERE newer.organization_id = current.organization_id
@@ -670,6 +680,7 @@ export async function loadSubledgerWorkspace(
           registerPageSize + 1,
           (page - 1) * registerPageSize,
           registerFilter.paymentStatus ?? "ALL",
+          reviewBill,
         ],
       );
     const openItemsResult = await client.query<OpenItemRow>(
@@ -886,6 +897,7 @@ export async function loadSubledgerWorkspace(
       demoOnly,
       canRead,
       canManage,
+      sourceTaxReview: { canReview: canReviewSourceTax, organizationName: principal.organizationName, roleLabel: principal.roleLabel },
       canPost,
       canSettle,
       canVoid,

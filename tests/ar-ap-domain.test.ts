@@ -54,6 +54,70 @@ function baseDocument() {
   };
 }
 
+function roundedBill(taxAmount = "8.88", grossAmount = "77.28") {
+  const input = baseDocument();
+  return {
+    ...input,
+    kind: "SUPPLIER_BILL" as const,
+    sourceTaxRoundingInvoice: { evidenceAssetId: ids.expense, netAmount: "68.40", taxAmount, grossAmount },
+    lines: [{ ...input.lines[0], netAmount: "68.40", tax: {
+      ...input.lines[0].tax, recoverablePercent: "100",
+      sourceTaxRounding: { amount: taxAmount, reason: "Invoice rounds at the document level", evidenceReference: "Synthetic invoice",
+        reviewed: true, invoiceLine: { ratePercent: "13", jurisdiction: "CA-ON" } },
+    } }],
+  };
+}
+
+describe("evidenced CAD supplier-invoice rounding", () => {
+  it.each([
+    ["8.79", "77.19", "-0.10"], ["8.88", "77.28", "-0.01"],
+    ["8.90", "77.30", "0.01"], ["8.99", "77.39", "0.10"],
+  ])("preserves source tax %s and gross %s through issue validation", (taxAmount, grossAmount, difference) => {
+    const snapshot = buildBusinessDocumentSnapshot(roundedBill(taxAmount, grossAmount), "CAD");
+    expect(snapshot).toMatchObject({ subtotal: "68.40", taxTotal: taxAmount, grossTotal: grossAmount });
+    expect(snapshot.lines[0].taxDecision).toMatchObject({
+      status: "APPLIED", ruleKey: "cad-invoice-rounding-v1",
+      sourceOverride: { calculatedAmount: "8.89", sourceAmount: taxAmount, adjustmentAmount: difference, evidenceReference: ids.expense },
+    });
+    expect(() => assertSnapshotTaxDecisionsCurrent(snapshot)).not.toThrow();
+  });
+
+  it("uses the ordinary decision when the original amounts agree", () => {
+    const snapshot = buildBusinessDocumentSnapshot(roundedBill("8.89", "77.29"), "CAD");
+    expect(snapshot.lines[0].taxDecision).toMatchObject({ ruleKey: "on-hst-input-standard", totalTax: "8.89" });
+    expect(snapshot.lines[0].taxDecision.sourceOverride).toBeUndefined();
+  });
+
+  it.each([["8.78", "77.18"], ["9.00", "77.40"]])("requires review for tax %s beyond ten cents", (tax, gross) => {
+    expect(() => buildBusinessDocumentSnapshot(roundedBill(tax, gross), "CAD")).toThrow(/CAD 0.10 per invoice/);
+  });
+
+  it("sums absolute component adjustments across lines even when signed differences cancel", () => {
+    const input = roundedBill();
+    const lines = ["8.83", "8.95"].map((amount) => ({ ...input.lines[0], tax: { ...input.lines[0].tax,
+      sourceTaxRounding: { ...input.lines[0].tax.sourceTaxRounding, amount },
+    } }));
+    expect(() => buildBusinessDocumentSnapshot({
+      ...input, lines, sourceTaxRoundingInvoice: { evidenceAssetId: ids.expense, netAmount: "136.80", taxAmount: "17.78", grossAmount: "154.58" },
+    }, "CAD")).toThrow(/sum of absolute tax rounding adjustments/);
+  });
+
+  it("rejects inconsistent totals, missing evidence, and a change in rate or jurisdiction", () => {
+    const input = roundedBill();
+    expect(() => buildBusinessDocumentSnapshot(roundedBill("8.88", "77.29"), "CAD")).toThrow(/match the original invoice/);
+    expect(() => buildBusinessDocumentSnapshot({ ...input,
+      sourceTaxRoundingInvoice: { ...input.sourceTaxRoundingInvoice, evidenceAssetId: undefined },
+    }, "CAD")).toThrow(/original invoice evidence/);
+    for (const invoiceLine of [{ ratePercent: "15", jurisdiction: "CA-ON" }, { ratePercent: "13", jurisdiction: "CA-NB" }]) {
+      const [line] = input.lines;
+      expect(() => buildBusinessDocumentSnapshot({ ...input, lines: [{ ...line,
+        tax: { ...line.tax, sourceTaxRounding: { ...line.tax.sourceTaxRounding, invoiceLine } },
+      }] }, "CAD")).toThrow(/same supported Canadian tax rate, jurisdiction and treatment/);
+    }
+    expect(() => buildBusinessDocumentSnapshot({ ...input, currency: "USD" }, "CAD")).toThrow(/CAD supplier bill/);
+  });
+});
+
 describe("AR/AP immutable source snapshots", () => {
   it("builds an exact Ontario sales-invoice tax and FX snapshot", () => {
     const snapshot = buildBusinessDocumentSnapshot(baseDocument(), "CAD");

@@ -13,9 +13,13 @@ export default async function BillsPage({
   const principal = await requireWorkspacePrincipal("/app/payables/bills");
   const parameters = await searchParams;
   const scalar = (key: string) => typeof parameters[key] === "string" ? parameters[key] : undefined;
+  const review = scalar("review")?.trim().toUpperCase();
+  const reviewBill = review && /^[A-Z0-9][A-Z0-9._/-]{0,49}$/.test(review) ? review : undefined;
+  const reviewLine = Number(scalar("line"));
+  const reviewDraft = scalar("draft");
   const entityContext = await currentWorkspaceEntityContext(principal);
   const entityParameter = scalar("entity");
-  const workspace = await loadSubledgerWorkspace(principal, "payables", {
+  const workspace = await loadSubledgerWorkspace(principal, "payables", reviewBill ? { reviewBill } : {
     search: scalar("q"),
     entityCode: entityParameter === undefined ? entityContext.selectedEntity?.code ?? "" : entityParameter,
     status: scalar("status"),
@@ -27,6 +31,12 @@ export default async function BillsPage({
     page: scalar("page") ? Number(scalar("page")) : undefined,
   }, entityContext.selectedEntity?.id ?? null);
   if (!workspace.canRead) return <TenantModuleUnavailable moduleName="Accounts payable" />;
+  const target = reviewBill && workspace.documents.find((document) => document.sourceNumber === reviewBill
+    && (!reviewDraft || document.id === reviewDraft)
+    && document.status === "DRAFT" && document.snapshot.kind === "SUPPLIER_BILL"
+    && document.snapshot.lines.some((line) => line.lineNumber === reviewLine && line.tax.sourceTaxOverride
+      && line.taxDecision.status === "MANUAL_REVIEW_REQUIRED"));
+  const initialTaxReview = target && workspace.canManage ? { document: target, lineNumber: reviewLine } : undefined;
   const ready = workspace.entities.some((entity) =>
     entity.periods.length > 0 && entity.partyAccounts.length > 0 &&
     entity.lineAccounts.length > 0 && entity.taxAccounts.length > 0);
@@ -44,12 +54,16 @@ export default async function BillsPage({
           This is one shared writable demo company. Every visitor can see changes until the seeded company is restored nightly. Use synthetic information only.
         </DemoNotice>
       )}
+      {review !== undefined && !initialTaxReview && (
+        <p role="status">{workspace.canManage ? "This bill line is no longer available for source-tax review." : "Payables draft access is required to open this review."} <Link href="/app/tax?status=review">Back to tax exceptions</Link></p>
+      )}
       {!ready ? (
         <EmptyState title="Payables setup is incomplete">
           Add an active legal entity, primary ledger, open fiscal period, supplier party account, chart combinations, and tax registration before entering bills.
         </EmptyState>
       ) : (
-        <ArApWorkspace key={JSON.stringify([workspace.registerFilter, workspace.pagination.page])} workspace={workspace} />
+        <ArApWorkspace key={JSON.stringify([workspace.registerFilter, workspace.pagination.page, reviewBill, reviewDraft, scalar("line")])}
+          workspace={workspace} initialTaxReview={initialTaxReview} />
       )}
     </div>
   );

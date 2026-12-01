@@ -11,6 +11,7 @@ import { requireWorkspacePrincipal } from "@/modules/workspace/access";
 import { TaxFilingWorkspace } from "../../_components/tax-filing-workspace.client";
 import { DemoNotice, EmptyState, PageHeader, StatusPill } from "../../_components/ui";
 import { RouteTabs } from "@/app/_components/route-tabs";
+import Link from "next/link";
 
 function displayAmount(currency: string, amount: string): string {
   return formatMoney(amount, currency);
@@ -229,7 +230,19 @@ export default async function TaxPage({ searchParams }: { searchParams: Promise<
                   <td className="amount-cell">{displayAmount(decision.currency, decision.taxableBasis)}</td>
                   <td className="amount-cell">{displayAmount(decision.currency, decision.totalTax)}</td>
                   <td><StatusPill status={decision.status} /></td>
-                  <td>{decision.reviewReason ?? "—"}</td>
+                  <td>{decision.reviewReason ?? "—"}
+                    {decision.sourceTaxReview && <>
+                      <small>Line {decision.sourceTaxReview.lineNumber} · Invoice total {displayAmount(decision.currency, decision.sourceTaxReview.grossTotal)}</small>
+                      <small>Evidence {decision.sourceTaxReview.evidenceReference}</small>
+                      {decision.sourceTaxReview.canReview
+                        ? <Link prefetch={false} href={`/app/payables/bills?${new URLSearchParams({ review: decision.sourceNumber,
+                          draft: decision.sourceDocumentId, line: String(decision.sourceTaxReview.lineNumber) })}`}
+                          aria-label={`Review source tax for ${decision.sourceNumber}, line ${decision.sourceTaxReview.lineNumber}`}>
+                          Review source tax
+                        </Link>
+                        : <small>Ask an authorized payables tax reviewer to open this draft.</small>}
+                    </>}
+                  </td>
                 </tr>
               ))}</tbody>
             </table>

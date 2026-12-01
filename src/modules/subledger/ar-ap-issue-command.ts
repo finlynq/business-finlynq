@@ -34,6 +34,7 @@ import {
   recordFromRow,
 } from "./ar-ap-persistence";
 import type { IssueBusinessDocumentCommand, IssuedDocumentResult } from "./ar-ap-types";
+import { assertSourceTaxRoundingEvidence } from "./evidence-store";
 
 export async function issueBusinessDocument(
   unparsedCommand: IssueBusinessDocumentCommand,
@@ -83,10 +84,16 @@ export async function issueBusinessDocument(
     if (snapshot.kind !== command.kind || snapshot.ownerModule !== policy.ownerModule) {
       throw new Error("Draft snapshot does not match its source-document owner module");
     }
-    if (snapshot.lines.some((line) => line.tax.sourceTaxOverride !== undefined || line.tax.sourceTaxRounding !== undefined)) {
+    const roundingInvoice = snapshot.sourceTaxRoundingInvoice;
+    if (snapshot.lines.some((line) => line.tax.sourceTaxOverride !== undefined
+      || (!roundingInvoice && line.tax.sourceTaxRounding !== undefined))) {
       await assertPermission(client, unparsedCommand.context, PERMISSIONS.overrideTaxDeterminations);
     }
     assertSnapshotTaxDecisionsCurrent(snapshot);
+    if (roundingInvoice) {
+      await assertSourceTaxRoundingEvidence(client, unparsedCommand.context.organizationId,
+        roundingInvoice.evidenceAssetId, snapshot.evidence ?? []);
+    }
     await validateDraftConfiguration(client, unparsedCommand.context, snapshot);
     const packVersions = await loadTaxPackVersions(client, snapshot);
 

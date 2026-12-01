@@ -28,7 +28,7 @@ case "$verification_mode" in
   *) fail "unknown mode '$verification_mode'; choose predecessor-upgrade or restore" ;;
 esac
 
-for command_name in awk createdb dropdb grep node pg_dump pg_restore psql; do
+for command_name in awk createdb dropdb grep node psql; do
   command -v "$command_name" >/dev/null 2>&1 || fail "required command is unavailable: $command_name"
 done
 
@@ -576,7 +576,17 @@ SQL
   readonly backup_password
   readonly dump_path="$temporary_root/main-populated.dump"
   readonly dump_listing="$temporary_root/main-populated.list"
-  PGPASSWORD="$backup_password" pg_dump \
+
+  # Match the archive tools to the server major even when the hosted runner upgrades
+  # its client. Newer pg_restore versions can emit settings PostgreSQL 16 rejects.
+  database_container="$(docker ps --filter ancestor=postgres:16 --filter publish=5432/tcp --format '{{.ID}}')"
+  [[ "$database_container" =~ ^[0-9a-f]{12}$ ]] || fail "expected one running PostgreSQL 16 CI service"
+  database_binding="$(docker port "$database_container" 5432/tcp)"
+  grep -Eq '^(127\.0\.0\.1|0\.0\.0\.0):5432$' <<< "$database_binding" ||
+    fail "PostgreSQL 16 CI service does not own the guarded host port"
+  readonly database_container
+
+  PGPASSWORD="$backup_password" docker exec --env PGPASSWORD "$database_container" pg_dump \
     --host "$PGHOST" \
     --port "$PGPORT" \
     --username business_finlynq_backup \
@@ -584,14 +594,13 @@ SQL
     --no-password \
     --format custom \
     --no-owner \
-    --no-privileges \
-    --file "$dump_path"
+    --no-privileges > "$dump_path"
   [[ -s "$dump_path" ]] || fail "pg_dump produced an empty archive"
-  pg_restore --list "$dump_path" > "$dump_listing"
+  docker exec --interactive "$database_container" pg_restore --list < "$dump_path" > "$dump_listing"
   grep -Fq "TABLE DATA public organizations" "$dump_listing" ||
     fail "pg_dump archive does not contain organization data"
 
-  PGPASSWORD="$PGPASSWORD" pg_restore \
+  PGPASSWORD="$PGPASSWORD" docker exec --interactive --env PGPASSWORD "$database_container" pg_restore \
     --host "$PGHOST" \
     --port "$PGPORT" \
     --username "$POSTGRES_USER" \
@@ -600,8 +609,7 @@ SQL
     --exit-on-error \
     --single-transaction \
     --no-owner \
-    --no-privileges \
-    "$dump_path"
+    --no-privileges < "$dump_path"
 
   run_migrations "$restore_database" "$repository_root/migrations/drizzle"
   reconcile_roles "$restore_database"
