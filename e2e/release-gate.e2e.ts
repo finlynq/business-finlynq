@@ -4,6 +4,7 @@ import {
   installReleaseAcceptanceRoute,
   releaseDelete,
   releaseGet,
+  releasePatch,
   releasePost,
 } from "./release-acceptance";
 import {
@@ -653,7 +654,7 @@ test("two-line supplier source tax can be reviewed from Exceptions at desktop an
     deniedEdit.idempotencyKey = crypto.randomUUID();
     deniedEdit.expectedVersion = 1;
     for (const entry of deniedEdit.lines) entry.tax.sourceTaxOverride.reviewedTreatment = "NONRECOVERABLE";
-    const denied = await page.request.patch("/api/payables/bills", { headers: await evidenceRequestHeaders(page), data: deniedEdit });
+    const denied = await releasePatch(page.request, "/api/payables/bills", { headers: await evidenceRequestHeaders(page), data: deniedEdit });
     expect(denied.status()).toBe(409);
     expect(await denied.json()).toMatchObject({ code: "SOURCE_TAX_AUTHORIZATION_REQUIRED" });
     await expect(line.getByLabel("Source tax amount")).toHaveValue("8.00");
