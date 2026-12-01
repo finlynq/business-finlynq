@@ -16,6 +16,7 @@ import {
   type DisplayedAccountSegment,
 } from "@/modules/ledger/account-key-display";
 import { withWorkspaceTenantRead } from "@/modules/workspace/tenant-read";
+import { principalCanWrite } from "@/modules/workspace/write-policy";
 
 function readContext(principal: SessionPrincipal): TenantTransactionContext {
   return {
@@ -1310,6 +1311,7 @@ export type TaxDeterminationSummary = Readonly<{
   packVersion: string;
   createdAt: string;
   reviewReason: string | null;
+  sourceTaxReview?: Readonly<{ lineNumber: number; evidenceReference: string; grossTotal: string; canReview: boolean }>;
 }>;
 
 type TaxDeterminationRow = Readonly<{
@@ -1330,6 +1332,9 @@ type TaxDeterminationRow = Readonly<{
   pack_version: string;
   created_at: string;
   review_reason: string | null;
+  review_line_number: number | null;
+  review_evidence_reference: string | null;
+  gross_total: string | null;
 }>;
 
 export async function loadTaxDeterminations(
@@ -1347,7 +1352,8 @@ export async function loadTaxDeterminations(
            snapshot.currency, snapshot.taxable_basis::text AS taxable_basis,
            snapshot.total_tax::text AS total_tax, pack.pack_key,
            pack.version AS pack_version, snapshot.created_at,
-           NULL::text AS review_reason
+           NULL::text AS review_reason, NULL::integer AS review_line_number,
+           NULL::text AS review_evidence_reference, NULL::text AS gross_total
          FROM tax_determination_snapshots snapshot
          JOIN legal_entities entity
            ON entity.organization_id = snapshot.organization_id
@@ -1377,7 +1383,12 @@ export async function loadTaxDeterminations(
            line.value -> 'taxDecision' ->> 'packKey' AS pack_key,
            line.value -> 'taxDecision' ->> 'packVersion' AS pack_version,
            source.created_at,
-           line.value -> 'taxDecision' ->> 'reviewReason' AS review_reason
+           line.value -> 'taxDecision' ->> 'reviewReason' AS review_reason,
+           CASE WHEN source.source_type = 'payables.supplier-bill'
+             AND (line.value -> 'tax') ? 'sourceTaxOverride'
+             THEN line.ordinality::integer END,
+           line.value -> 'tax' -> 'sourceTaxOverride' ->> 'evidenceReference',
+           source.snapshot ->> 'grossTotal'
          FROM source_documents source
          JOIN legal_entities entity
            ON entity.organization_id = source.organization_id
@@ -1403,12 +1414,19 @@ export async function loadTaxDeterminations(
        SELECT id, entity_code, ledger_code, source_document_id, source_type,
          source_number, source_status, status, rule_key, jurisdiction, currency,
          taxable_basis, total_tax, pack_key, pack_version, created_at::text,
-         review_reason
+         review_reason, review_line_number, review_evidence_reference, gross_total
        FROM determinations
        ORDER BY created_at DESC, id DESC
        LIMIT 250`,
       [principal.organizationId, options.reviewOnly === true],
     );
+    function hasPermission(permission: Permission) {
+      return actorHasActivePermission(client, { organizationId: principal.organizationId, actorId: principal.userId, permission });
+    }
+    const canReadBills = options.reviewOnly && result.rows.some((row) => row.review_line_number !== null)
+      && await hasPermission(PERMISSIONS.readPayables);
+    const canReview = Boolean(canReadBills && principalCanWrite(principal)
+      && await hasPermission(PERMISSIONS.managePayables) && await hasPermission(PERMISSIONS.overrideTaxDeterminations));
     return result.rows.map((row) => ({
       id: row.id,
       entityCode: row.entity_code,
@@ -1427,6 +1445,10 @@ export async function loadTaxDeterminations(
       packVersion: row.pack_version,
       createdAt: row.created_at,
       reviewReason: row.review_reason,
+      ...(canReadBills && row.review_line_number && row.review_evidence_reference && row.gross_total ? {
+        sourceTaxReview: { lineNumber: row.review_line_number, evidenceReference: row.review_evidence_reference,
+          grossTotal: row.gross_total, canReview },
+      } : {}),
     }));
   });
 }

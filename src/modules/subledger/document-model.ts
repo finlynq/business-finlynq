@@ -1,4 +1,4 @@
-import { applySourceTaxRounding, sourceTaxRoundingSchema } from "./source-tax-rounding";
+import { applySourceTaxRounding, CAD_INVOICE_ROUNDING_LIMIT, sourceTaxRoundingInvoiceSchema, sourceTaxRoundingSchema } from "./source-tax-rounding";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { evidenceReferencesSchema } from "./evidence-model";
@@ -484,6 +484,7 @@ export const businessDocumentInputSchema = z.object({
   fx: fxSnapshotSchema,
   description: z.string().trim().min(1).max(500),
   lines: z.array(businessDocumentLineInputSchema).min(1).max(200),
+  sourceTaxRoundingInvoice: sourceTaxRoundingInvoiceSchema.optional(),
 }).strict();
 
 const businessDocumentRequestSchema = businessDocumentInputSchema.extend({
@@ -730,6 +731,7 @@ export const businessDocumentSnapshotSchema = z.object({
   grossTotal: z.string(),
   grossFunctional: z.string(),
   evidence: evidenceReferencesSchema.optional(),
+  sourceTaxRoundingInvoice: sourceTaxRoundingInvoiceSchema.required({ evidenceAssetId: true }).optional(),
 }).strict().superRefine((value, context) => {
   validateSnapshotProviderPair(value, context);
   for (const line of value.lines) {
@@ -872,9 +874,10 @@ function buildTaxFacts(
 function decideLineTax(
   tax: z.infer<typeof taxInputSchema>,
   facts: TaxFacts,
+  invoiceEvidenceAssetId?: string,
 ): TaxDecision {
   const baseDecision = decideTax(tax.packKey, facts);
-  if (tax.sourceTaxRounding) return applySourceTaxRounding(baseDecision, tax.sourceTaxRounding);
+  if (tax.sourceTaxRounding) return applySourceTaxRounding(baseDecision, tax.sourceTaxRounding, invoiceEvidenceAssetId);
   const override = tax.sourceTaxOverride;
   if (!override) return baseDecision;
   const ontarioInsuranceRst = facts.direction === "PURCHASE"
@@ -1045,11 +1048,58 @@ function assertTaxDecisionAccountingShape(
   }
 }
 
+type SourceTaxRoundingInvoice = z.infer<typeof sourceTaxRoundingInvoiceSchema>;
+
+function assertInvoiceRoundingPolicy(input: {
+  kind: BusinessDocumentSnapshot["kind"];
+  currency: string;
+  sourceTaxRoundingInvoice?: SourceTaxRoundingInvoice;
+  lines: readonly { tax: z.infer<typeof taxInputSchema> }[];
+}): void {
+  if (!input.sourceTaxRoundingInvoice) {
+    if (input.lines.some(({ tax }) => tax.sourceTaxRounding?.invoiceLine)) {
+      throw new BusinessDocumentValidationError("SOURCE_TAX_ROUNDING_REVIEW_REQUIRED", "Provide the invoice totals and original evidence for invoice rounding.");
+    }
+    return;
+  }
+  if (input.kind !== "SUPPLIER_BILL" || input.currency !== "CAD" || !input.sourceTaxRoundingInvoice.evidenceAssetId
+    || !input.lines.some(({ tax }) => tax.sourceTaxRounding)
+    || input.lines.some(({ tax }) => tax.sourceTaxOverride)) {
+    throw new BusinessDocumentValidationError("SOURCE_TAX_ROUNDING_REVIEW_REQUIRED", "Invoice rounding requires a CAD supplier bill with original invoice evidence and no separate source-tax overrides.");
+  }
+}
+
+function assertInvoiceRoundingAmounts(input: {
+  sourceTaxRoundingInvoice?: SourceTaxRoundingInvoice;
+  subtotal: string;
+  taxTotal: string;
+  grossTotal: string;
+  lines: readonly { tax: z.infer<typeof taxInputSchema>; taxDecision: Pick<TaxDecision, "facts" | "components"> }[];
+}): void {
+  const invoice = input.sourceTaxRoundingInvoice;
+  if (!invoice) return;
+  if (!exact(input.subtotal).equals(invoice.netAmount) || !exact(input.taxTotal).equals(invoice.taxAmount)
+    || !exact(input.grossTotal).equals(invoice.grossAmount)
+    || !exact(invoice.netAmount).plus(invoice.taxAmount).equals(invoice.grossAmount)) {
+    throw new BusinessDocumentValidationError("SOURCE_TAX_ROUNDING_REVIEW_REQUIRED", "The draft net, tax and gross totals must match the original invoice and reconcile exactly.");
+  }
+
+  const adjustments = input.lines.flatMap(({ tax, taxDecision }) => {
+    if (!tax.sourceTaxRounding) return [];
+    const base = decideTax(tax.packKey, taxDecision.facts);
+    return base.components.map((component, index) => exact(taxDecision.components[index].amount).minus(component.amount).abs());
+  });
+  if (sumExact(adjustments).greaterThan(CAD_INVOICE_ROUNDING_LIMIT)) {
+    throw new BusinessDocumentValidationError("SOURCE_TAX_ROUNDING_REVIEW_REQUIRED", "The sum of absolute tax rounding adjustments exceeds CAD 0.10 for this invoice. Send it for tax review.");
+  }
+}
+
 export function buildBusinessDocumentSnapshot(
   unparsedInput: z.input<typeof businessDocumentInputSchema>,
   unparsedFunctionalCurrency: string,
 ): BusinessDocumentSnapshot {
   const parsed = businessDocumentInputSchema.parse(unparsedInput);
+  assertInvoiceRoundingPolicy(parsed);
   // Credit entry uses positive magnitudes; immutable accounting/tax facts carry
   // their reversing sign. Editing clients convert the snapshot back to magnitudes.
   const input = parsed.kind === "SUPPLIER_CREDIT_NOTE" ? {
@@ -1103,7 +1153,7 @@ export function buildBusinessDocumentSnapshot(
         );
       }
     }
-    const decision = decideLineTax(line.tax, buildTaxFacts(policy.direction, line, input));
+    const decision = decideLineTax(line.tax, buildTaxFacts(policy.direction, line, input), input.sourceTaxRoundingInvoice?.evidenceAssetId);
     assertTaxDecisionAccountingShape(decision, policy.direction, input.currency, line.netAmount);
     return {
       lineNumber,
@@ -1125,6 +1175,13 @@ export function buildBusinessDocumentSnapshot(
       .filter((component) => component.treatment === "SELF_ASSESSED_PAYABLE")
       .map((component) => component.amount)));
   const grossTotal = subtotal.plus(taxTotal).minus(selfAssessedTaxTotal);
+  assertInvoiceRoundingAmounts({
+    sourceTaxRoundingInvoice: input.sourceTaxRoundingInvoice,
+    lines,
+    subtotal: subtotal.toFixed(),
+    taxTotal: taxTotal.toFixed(),
+    grossTotal: grossTotal.toFixed(),
+  });
   if (grossTotal.isZero()) {
     throw new BusinessDocumentValidationError(
       "ZERO_GROSS_UNSUPPORTED",
@@ -1152,6 +1209,7 @@ export function buildBusinessDocumentSnapshot(
     schemaVersion: 1,
     kind: input.kind,
     ...(input.originalInvoiceSourceDocumentId ? { originalInvoiceSourceDocumentId: input.originalInvoiceSourceDocumentId } : {}),
+    ...(input.sourceTaxRoundingInvoice ? { sourceTaxRoundingInvoice: input.sourceTaxRoundingInvoice } : {}),
     ownerModule: policy.ownerModule,
     sourceType: policy.sourceType,
     sourceNumber: input.sourceNumber,
@@ -1178,8 +1236,9 @@ export function buildBusinessDocumentSnapshot(
 }
 
 export function assertSnapshotTaxDecisionsCurrent(snapshot: BusinessDocumentSnapshot): void {
+  assertInvoiceRoundingPolicy(snapshot);
   for (const line of snapshot.lines) {
-    const current = decideLineTax(line.tax, line.taxDecision.facts);
+    const current = decideLineTax(line.tax, line.taxDecision.facts, snapshot.sourceTaxRoundingInvoice?.evidenceAssetId);
     const currentHash = canonicalHash(current);
     if (currentHash !== line.taxDecisionHash) {
       throw new Error(
@@ -1192,6 +1251,7 @@ export function assertSnapshotTaxDecisionsCurrent(snapshot: BusinessDocumentSnap
       );
     }
   }
+  assertInvoiceRoundingAmounts(snapshot);
 }
 
 export function sourceContentHash(snapshot: SubledgerSourceSnapshot): string {

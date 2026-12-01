@@ -134,6 +134,16 @@ export async function insertTaxDeterminationSnapshots(
           registrationReference: line.tax.registrationId ?? null,
           evidenceReference: line.tax.evidenceReference ?? null,
           locationCode: line.tax.locationCode ?? null,
+          ...(input.snapshot.sourceTaxRoundingInvoice && decision.sourceOverride ? {
+            sourceTaxRounding: {
+              policyVersion: decision.ruleKey,
+              calculatedTax: decision.sourceOverride.calculatedAmount,
+              sourceTax: decision.sourceOverride.sourceAmount,
+              difference: decision.sourceOverride.adjustmentAmount,
+              evidenceReference: decision.sourceOverride.evidenceReference,
+              actorId: input.context.actorId,
+            },
+          } : {}),
       }),
       components: JSON.stringify(decision.components),
       rounding: JSON.stringify({ method: decision.rounding, lineNumber: line.lineNumber }),
