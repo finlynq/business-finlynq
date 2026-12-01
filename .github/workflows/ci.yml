@@ -17,8 +17,7 @@ permissions:
 
 jobs:
   verify:
-    # The dump/restore checks use the runner's PostgreSQL client against the PostgreSQL 16 service.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
       postgres:

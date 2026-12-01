@@ -275,17 +275,19 @@ describe("CI predecessor-upgrade and restore verification", () => {
     expect(lifecycleScript).toContain(
       "source database is missing the bootstrapped demo organization sentinel",
     );
-    expect(lifecycleScript).toContain("PGPASSWORD=\"$backup_password\" pg_dump");
+    expect(lifecycleScript).toContain("docker ps --filter ancestor=postgres:16 --filter publish=5432/tcp");
+    expect(lifecycleScript).toContain('docker port "$database_container" 5432/tcp');
+    expect(lifecycleScript).toContain('PGPASSWORD="$backup_password" docker exec --env PGPASSWORD "$database_container" pg_dump');
     expect(lifecycleScript).toContain("--format custom");
     expect(lifecycleScript).toContain("--no-owner");
     expect(lifecycleScript).toContain("--no-privileges");
     expect(lifecycleScript).toContain(
-      'pg_restore --list "$dump_path" > "$dump_listing"',
+      'docker exec --interactive "$database_container" pg_restore --list < "$dump_path" > "$dump_listing"',
     );
     expect(lifecycleScript).toContain(
       'grep -Fq "TABLE DATA public organizations" "$dump_listing"',
     );
-    expect(lifecycleScript).toContain("PGPASSWORD=\"$PGPASSWORD\" pg_restore");
+    expect(lifecycleScript).toContain('PGPASSWORD="$PGPASSWORD" docker exec --interactive --env PGPASSWORD "$database_container" pg_restore');
     expect(lifecycleScript).toContain("--exit-on-error");
     expect(lifecycleScript).toContain("--single-transaction");
     expect(lifecycleScript).toContain('run_migrations "$restore_database"');
