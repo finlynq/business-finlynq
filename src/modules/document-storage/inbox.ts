@@ -410,7 +410,15 @@ export async function completeInboxDocument(context: TenantTransactionContext, i
       let statementImport: Awaited<ReturnType<typeof importBankStatementInTransaction>> | null = null;
       let postedJournalEvidence: Awaited<ReturnType<typeof linkFiledInboxEvidenceInTransaction>> | null = null;
       if (command.action.type === "CREATE_DRAFT") {
-        const saved = await createBusinessDocumentDraftInTransaction(client, { ...command.action.draft, context, idempotencyKey: `inbox:${row.id}` }, [{ assetId, purpose: "INVOICE" }]);
+        const draft = command.action.draft;
+        const rounding = draft.sourceTaxRoundingInvoice;
+        if (rounding?.evidenceAssetId) {
+          throw new StorageError("STORAGE_DRAFT_MISMATCH", "Invoice rounding in CREATE_DRAFT must use this inbox original. Omit evidenceAssetId.");
+        }
+        const saved = await createBusinessDocumentDraftInTransaction(client, {
+          ...draft, context, idempotencyKey: `inbox:${row.id}`,
+          ...(rounding ? { sourceTaxRoundingInvoice: { ...rounding, evidenceAssetId: assetId } } : {}),
+        }, [{ assetId, purpose: "INVOICE" }]);
         const snapshot = businessDocumentSnapshotSchema.parse(saved.document.snapshot);
         if (!businessDocumentMatchesMetadata(snapshot, command.metadata)) throw new StorageError("STORAGE_TOTAL_MISMATCH", "The draft date, currency, and calculated total must match the invoice extraction.");
         sourceDocumentId = saved.document.id;

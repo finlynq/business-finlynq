@@ -108,6 +108,7 @@ function onePagePdf() {
   body += `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${start}\n%%EOF`;
   return Buffer.from(body);
 }
+
 const draftInput = { kind: "SUPPLIER_BILL" as const, sourceNumber: "INBOX-BILL", ledgerId: randomUUID(), legalEntityId: ids.entity,
   partyAccountId: randomUUID(), controlAccountCombinationId: randomUUID(), documentDate: "2026-09-04", accountingDate: "2026-09-04", periodId: randomUUID(), dueOn: "2026-09-30", currency: "USD",
   fx: { rate: "1", source: "FUNCTIONAL" as const, effectiveAt: "2026-09-04T00:00:00Z", quoteConvention: "FUNCTIONAL_UNITS_PER_TRANSACTION_UNIT" as const }, description: "Cloud invoice",
@@ -1065,6 +1066,37 @@ run("cloud inbox PostgreSQL lifecycle", () => {
     const evidence = await downloadDocumentEvidence({ context: requestContext(), assetId: filed.item.assetId!, sourceDocumentId: filed.item.sourceDocumentId! });
     expect(createHash("sha256").update(evidence.bytes).digest("hex")).toBe(read.sha256);
     evidence.bytes.fill(0);
+  });
+  it("binds CAD invoice rounding to the claimed scanned original and replays once", async () => {
+    const item = await discover("subscription-rounding.png", "Synthetic invoice: 68.40 plus 8.88 HST at 13% equals 77.28 CAD");
+    const claim = randomUUID();
+    await claimInboxDocument(requestContext(), { itemId: item.id, claimId: claim });
+    const read = await readInboxDocument(requestContext(), { itemId: item.id, claimId: claim });
+    const draft = { ...draftInput, sourceNumber: "INBOX-CAD-ROUNDING", currency: "CAD",
+      fx: { ...draftInput.fx, rate: "0.75", source: "Synthetic rate" }, taxAccountCombinationId: randomUUID(),
+      sourceTaxRoundingInvoice: { netAmount: "68.40", taxAmount: "8.88", grossAmount: "77.28" },
+      lines: [{ ...draftInput.lines[0], netAmount: "68.40", tax: {
+        packKey: "ca.on.hst", category: "STANDARD" as const, destinationCountry: "CA", destinationRegion: "ON", registrationId: "synthetic-hst-registration",
+        recoverablePercent: "0", sourceTaxRounding: { amount: "8.88", reason: "Original invoice verified", evidenceReference: "subscription-rounding.png",
+          reviewed: true, invoiceLine: { ratePercent: "13", jurisdiction: "CA-ON" } },
+      } }],
+    };
+    const command = { itemId: item.id, claimId: claim, sha256: read.sha256,
+      metadata: { documentType: "PURCHASE_INVOICE" as const, documentDate: draft.documentDate,
+        counterparty: "Synthetic supplier", reference: draft.sourceNumber, currency: "CAD", total: "77.28" },
+      action: { type: "CREATE_DRAFT" as const, draft }, reason: "Review original subscription invoice" };
+    await expect(completeInboxDocument(requestContext(), { ...command,
+      action: { ...command.action, draft: { ...draft, sourceTaxRoundingInvoice: { ...draft.sourceTaxRoundingInvoice, evidenceAssetId: randomUUID() } } },
+    }, true)).rejects.toMatchObject({ code: "STORAGE_DRAFT_MISMATCH" });
+    await expect(completeInboxDocument(requestContext(), { ...command, metadata: { ...command.metadata, total: "77.29" } }, true))
+      .rejects.toMatchObject({ code: "STORAGE_TOTAL_MISMATCH" });
+    const saved = await completeInboxDocument(requestContext(), command, true);
+    expect((await completeInboxDocument(requestContext(), command, true)).item.sourceDocumentId).toBe(saved.item.sourceDocumentId);
+    const stored = (await owner.query("SELECT snapshot FROM source_documents WHERE id=$1", [saved.item.sourceDocumentId])).rows[0];
+    expect(stored.snapshot).toMatchObject({ subtotal: "68.40", taxTotal: "8.88", grossTotal: "77.28",
+      evidence: [{ assetId: saved.item.assetId, purpose: "INVOICE" }],
+      sourceTaxRoundingInvoice: { evidenceAssetId: saved.item.assetId },
+    });
   });
   it("binds OAuth state to the session and invalidates it on disconnect", async () => {
     const started = await startStorageConnection(principal, { provider: "GOOGLE_DRIVE", legalEntityId: ids.entity, module: "payables", label: "Purchases", connectionId: ids.connection, sharedWithOrganization: true, accessAcknowledged: true });

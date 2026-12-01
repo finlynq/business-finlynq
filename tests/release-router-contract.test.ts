@@ -858,7 +858,8 @@ describe("stable fail-closed release router", () => {
     );
     expect(releaseAcceptance).toContain('const acceptanceHeader = "Authorization"');
     expect(releaseAcceptance).toContain('`Bearer ${releaseAcceptanceToken}`');
-    expect(occurrences(releaseAcceptance, /maxRedirects: 0/g)).toBe(3);
+    expect(occurrences(releaseAcceptance, /maxRedirects: 0/g)).toBe(4);
+    expect(releaseGate).toContain('releasePatch(page.request, "/api/payables/bills"');
     expect(releaseGate).toContain("installReleaseAcceptanceRoute(contextA)");
     expect(releaseGate).toContain("installReleaseAcceptanceRoute(contextB)");
     expect(releaseGate).toContain("installReleaseAcceptanceRoute(contextC)");

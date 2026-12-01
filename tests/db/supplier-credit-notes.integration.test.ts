@@ -45,6 +45,58 @@ run("supplier credit posting and application",()=>{
  },30000);
  afterAll(async()=>{await closeDatabasePool();await owner.end();vi.unstubAllEnvs();});
 
+ it("issues the evidenced rounding bill once under ordinary payables permissions", async () => {
+   const original = Buffer.from("%PDF-1.4\nSynthetic supplier invoice: 68.40 + 8.88 = 77.28\n%%EOF");
+   const { asset } = await uploadDocumentEvidence({ context: context(), module: "payables", filename: "rounding-invoice.pdf",
+     mimeType: "application/pdf", byteSize: original.length, contentBase64: original.toString("base64"),
+     sha256: createHash("sha256").update(original).digest("hex"), idempotencyKey: randomUUID() });
+   const command = { context: context(), kind: "SUPPLIER_BILL" as const, sourceNumber: "ROUNDING-" + randomUUID(),
+     ledgerId: id.ledger, legalEntityId: id.entity, partyAccountId: id.partyAccount, controlAccountCombinationId: id.payableCombination,
+     taxAccountCombinationId: id.cashCombination, documentDate: "2025-12-15", accountingDate: "2025-12-15",
+     periodId: id.period, dueOn: "2025-12-31", currency: "CAD", description: "Synthetic rounding invoice", idempotencyKey: randomUUID(),
+     sourceTaxRoundingInvoice: { evidenceAssetId: asset.assetId, netAmount: "68.40", taxAmount: "8.88", grossAmount: "77.28" },
+     lines: [{ description: "Software subscription", accountCombinationId: id.expenseCombination, netAmount: "68.40", tax: {
+       packKey: "ca.on.hst", category: "STANDARD" as const, destinationCountry: "CA", destinationRegion: "ON",
+       destinationCity: "Ottawa", registrationId: id.taxRegistration, recoverablePercent: "100",
+       sourceTaxRounding: { amount: "8.88", reason: "Confirmed printed subscription tax", evidenceReference: "Synthetic invoice",
+         reviewed: true, invoiceLine: { ratePercent: "13", jurisdiction: "CA-ON" } },
+     } }],
+   };
+   const removePermission = (permission: string) => owner.query(
+     "DELETE FROM role_permissions WHERE organization_id=$1 AND role_id=$2 AND permission_key=$3", [id.org, id.role, permission]);
+   const grantPermission = (permission: string) => owner.query(
+     "INSERT INTO role_permissions (organization_id,role_id,permission_key) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", [id.org, id.role, permission]);
+   await removePermission("tax.determinations.override");
+   try {
+     await expect(createBusinessDocumentDraft({ ...command, sourceTaxRoundingInvoice: {
+       ...command.sourceTaxRoundingInvoice, evidenceAssetId: randomUUID(),
+     } })).rejects.toMatchObject({ code: "SOURCE_TAX_ROUNDING_REVIEW_REQUIRED" });
+     const draft = await createBusinessDocumentDraft(command);
+     expect((await createBusinessDocumentDraft(command)).document.id).toBe(draft.document.id);
+     const edit = await editBusinessDocumentDraft({ ...command, expectedVersion: 1, fxResolutionMode: "PRESERVE", idempotencyKey: randomUUID() });
+     const issueCommand = { context: context(), kind: command.kind, sourceNumber: command.sourceNumber, expectedVersion: 2, idempotencyKey: randomUUID() };
+     await removePermission("ledger.journal.post");
+     try {
+       await expect(issueBusinessDocument(issueCommand)).rejects.toThrow(/permission/i);
+     } finally {
+       await grantPermission("ledger.journal.post");
+     }
+     const posted = await issueBusinessDocument(issueCommand);
+     expect((await issueBusinessDocument(issueCommand)).document.id).toBe(posted.document.id);
+     expect(edit.document.snapshot).toMatchObject({ evidence: [{ assetId: asset.assetId, purpose: "INVOICE" }] });
+     expect(posted.document.snapshot).toMatchObject({ subtotal: "68.40", taxTotal: "8.88", grossTotal: "77.28" });
+     const payable = (await listPayableOpenItems({ context: context(), documentKind: "BILL" })).find((item) => item.openItemId === posted.openItemId);
+     expect(payable?.remainingAmount).toBe("77.280000000");
+     const audit = (await owner.query("SELECT evidence_snapshot, created_at FROM tax_determination_snapshots WHERE source_document_id=$1", [posted.document.id])).rows;
+     expect(audit).toEqual([expect.objectContaining({ created_at: expect.any(Date), evidence_snapshot: expect.objectContaining({
+       sourceTaxRounding: { policyVersion: "cad-invoice-rounding-v1", calculatedTax: "8.89", sourceTax: "8.88",
+         difference: "-0.01", evidenceReference: asset.assetId, actorId: id.actor },
+     }) })]);
+   } finally {
+     await grantPermission("tax.determinations.override");
+   }
+ }, 30_000);
+
  async function issue(kind: "SUPPLIER_BILL" | "SUPPLIER_CREDIT_NOTE", netAmount: string, currency="CAD", rate="1") {
    const sourceNumber=(kind === "SUPPLIER_BILL" ? "BILL-" : "CREDIT-")+randomUUID();
    const command={context:context(),kind,sourceNumber,ledgerId:id.ledger,legalEntityId:id.entity,
