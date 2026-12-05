@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  approveSupplierBillSourceTaxSnapshot,
   assertSnapshotTaxDecisionsCurrent,
   buildBusinessDocumentSnapshot,
   businessDocumentSnapshotSchema,
@@ -256,7 +257,10 @@ describe("AR/AP immutable source snapshots", () => {
     expect(pending.lines[0]?.taxDecision.sourceOverride?.state).toBe("PENDING_REVIEW");
     expect(() => assertSnapshotTaxDecisionsCurrent(pending)).toThrow("manual review");
 
-    const reviewed = bill("NONRECOVERABLE");
+    const reviewed = approveSupplierBillSourceTaxSnapshot(pending, [1]);
+    expect(reviewed).toEqual(bill("NONRECOVERABLE"));
+    expect(() => approveSupplierBillSourceTaxSnapshot(pending, [1, 2])).toThrow("exact pending lines");
+    expect(() => approveSupplierBillSourceTaxSnapshot(reviewed, [1])).toThrow("no longer pending");
     expect(reviewed.lines[0]?.taxDecision.components).toEqual([
       expect.objectContaining({ key: "ON_INSURANCE_RST_NONRECOVERABLE", amount: "8.00", treatment: "NONRECOVERABLE" }),
     ]);

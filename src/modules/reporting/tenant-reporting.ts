@@ -1311,7 +1311,9 @@ export type TaxDeterminationSummary = Readonly<{
   packVersion: string;
   createdAt: string;
   reviewReason: string | null;
-  sourceTaxReview?: Readonly<{ lineNumber: number; evidenceReference: string; grossTotal: string; canReview: boolean }>;
+  sourceTaxReview?: Readonly<{
+    lineNumber: number; evidenceReference: string; grossTotal: string; recoverablePercent: string; canReview: boolean;
+  }>;
 }>;
 
 type TaxDeterminationRow = Readonly<{
@@ -1335,6 +1337,7 @@ type TaxDeterminationRow = Readonly<{
   review_line_number: number | null;
   review_evidence_reference: string | null;
   gross_total: string | null;
+  recoverable_percent: string | null;
 }>;
 
 export async function loadTaxDeterminations(
@@ -1353,7 +1356,7 @@ export async function loadTaxDeterminations(
            snapshot.total_tax::text AS total_tax, pack.pack_key,
            pack.version AS pack_version, snapshot.created_at,
            NULL::text AS review_reason, NULL::integer AS review_line_number,
-           NULL::text AS review_evidence_reference, NULL::text AS gross_total
+           NULL::text AS review_evidence_reference, NULL::text AS gross_total, NULL::text AS recoverable_percent
          FROM tax_determination_snapshots snapshot
          JOIN legal_entities entity
            ON entity.organization_id = snapshot.organization_id
@@ -1386,9 +1389,10 @@ export async function loadTaxDeterminations(
            line.value -> 'taxDecision' ->> 'reviewReason' AS review_reason,
            CASE WHEN source.source_type = 'payables.supplier-bill'
              AND (line.value -> 'tax') ? 'sourceTaxOverride'
+             AND (line.value -> 'tax' -> 'sourceTaxOverride' ->> 'reviewedTreatment') IS NULL
              THEN line.ordinality::integer END,
            line.value -> 'tax' -> 'sourceTaxOverride' ->> 'evidenceReference',
-           source.snapshot ->> 'grossTotal'
+           source.snapshot ->> 'grossTotal', line.value -> 'tax' ->> 'recoverablePercent'
          FROM source_documents source
          JOIN legal_entities entity
            ON entity.organization_id = source.organization_id
@@ -1414,7 +1418,7 @@ export async function loadTaxDeterminations(
        SELECT id, entity_code, ledger_code, source_document_id, source_type,
          source_number, source_status, status, rule_key, jurisdiction, currency,
          taxable_basis, total_tax, pack_key, pack_version, created_at::text,
-         review_reason, review_line_number, review_evidence_reference, gross_total
+         review_reason, review_line_number, review_evidence_reference, gross_total, recoverable_percent
        FROM determinations
        ORDER BY created_at DESC, id DESC
        LIMIT 250`,
@@ -1447,7 +1451,7 @@ export async function loadTaxDeterminations(
       reviewReason: row.review_reason,
       ...(canReadBills && row.review_line_number && row.review_evidence_reference && row.gross_total ? {
         sourceTaxReview: { lineNumber: row.review_line_number, evidenceReference: row.review_evidence_reference,
-          grossTotal: row.gross_total, canReview },
+          grossTotal: row.gross_total, recoverablePercent: row.recoverable_percent ?? "0", canReview },
       } : {}),
     }));
   });

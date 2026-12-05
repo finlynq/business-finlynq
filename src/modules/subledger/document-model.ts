@@ -13,6 +13,7 @@ import { decideTax } from "@/modules/tax/engine";
 import type { TaxDecision, TaxDirection, TaxFacts } from "@/modules/tax/types";
 import { settlementMethodSchema, validateSettlementFunding } from "./settlement-funding";
 import { BusinessDocumentValidationError } from "./validation-errors";
+import { purchaseSourceTaxTreatment } from "./source-tax-review";
 
 const positiveAmountSchema = z.string().trim().regex(/^\d+(?:\.\d{1,9})?$/).refine(
   (value) => exact(value).greaterThan(0),
@@ -524,6 +525,13 @@ export const editBusinessDocumentSchema = businessDocumentRequestSchema.extend({
   fxResolutionMode: z.enum(["RESOLVE", "PRESERVE", "EXPLICIT"]).optional(),
   idempotencyKey: idempotencyKeySchema,
 }).strict().superRefine(validateEditBusinessDocumentFxMode);
+
+export const approveSupplierBillSourceTaxSchema = z.object({
+  sourceNumber: sourceNumberSchema,
+  sourceDocumentId: z.uuid(),
+  lineNumbers: z.array(z.number().int().positive()).min(1).max(200),
+  idempotencyKey: idempotencyKeySchema,
+}).strict();
 
 export const issueBusinessDocumentSchema = z.object({
   kind: businessDocumentKindSchema,
@@ -1252,6 +1260,38 @@ export function assertSnapshotTaxDecisionsCurrent(snapshot: BusinessDocumentSnap
     }
   }
   assertInvoiceRoundingAmounts(snapshot);
+}
+
+export function approveSupplierBillSourceTaxSnapshot(
+  snapshot: BusinessDocumentSnapshot,
+  lineNumbers: readonly number[],
+): BusinessDocumentSnapshot {
+  if (snapshot.kind !== "SUPPLIER_BILL" || lineNumbers.length === 0) {
+    throw new Error("Source tax approval requires pending supplier bill lines");
+  }
+  const pending = new Set(lineNumbers);
+  if (pending.size !== lineNumbers.length) throw new Error("Source tax approval requires distinct lines");
+  const lines = snapshot.lines.map((line) => {
+    if (!pending.delete(line.lineNumber)) return line;
+
+    const override = line.tax.sourceTaxOverride;
+    if (!override || override.reviewedTreatment || line.taxDecision.status !== "MANUAL_REVIEW_REQUIRED") {
+      throw new Error(`Source tax on line ${line.lineNumber} is no longer pending`);
+    }
+    const reviewedTreatment = purchaseSourceTaxTreatment(line.tax.recoverablePercent);
+    const tax = { ...line.tax, sourceTaxOverride: { ...override, reviewedTreatment } };
+    const decision = decideLineTax(tax, line.taxDecision.facts);
+    assertTaxDecisionAccountingShape(decision, "PURCHASE", snapshot.currency, line.netAmount);
+    if (!exact(decision.totalTax).equals(line.taxDecision.totalTax)
+        || canonicalHash(decision.components) !== canonicalHash(line.taxDecision.components)) {
+      throw new Error(`Saved tax on line ${line.lineNumber} changed. Review the bill before approving.`);
+    }
+    return { ...line, tax, taxDecision: decision, taxDecisionHash: canonicalHash(decision) };
+  });
+  if (pending.size) {
+    throw new Error("Source tax approval requires the exact pending lines");
+  }
+  return businessDocumentSnapshotSchema.parse({ ...snapshot, lines });
 }
 
 export function sourceContentHash(snapshot: SubledgerSourceSnapshot): string {

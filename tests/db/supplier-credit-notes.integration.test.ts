@@ -7,6 +7,7 @@ import { loadOrganizationRootKek } from "@/security/root-secret";
 import { createBusinessDocumentDraft, editBusinessDocumentDraft, issueBusinessDocument, listPayableOpenItems,
   voidSettlementAndReverseAllocations, voidIssuedBusinessDocument } from "@/modules/subledger/ar-ap-service";
 import { applySupplierCredit } from "@/modules/subledger/supplier-credit-application";
+import { approveSupplierBillSourceTax } from "@/modules/subledger/ar-ap-draft-commands";
 import { uploadDocumentEvidence, attachDocumentEvidence, downloadDocumentEvidence } from "@/modules/subledger/evidence-service";
 vi.mock("@/security/evidence-scanner", () => ({ scanEvidence: vi.fn(async () => ({ version: "Synthetic integration scanner", scannedAt: new Date().toISOString() })) }));
 const run=process.env.TEST_DATABASE_URL&&process.env.TEST_APP_DATABASE_URL?describe:describe.skip;
@@ -19,7 +20,7 @@ run("supplier credit posting and application",()=>{
     for (const actor of [id.actor, id.outsider]) await owner.query("INSERT INTO users(id,email_lookup_hash,email_ciphertext,password_hash,active) VALUES($1,$2,'synthetic-encrypted','synthetic-hash',true)", [actor, `tax-refresh-${actor}`]);
     await owner.query("INSERT INTO organization_memberships(id,organization_id,user_id,active) VALUES($1,$2,$3,true)", [id.member, id.org, id.actor]);
     await owner.query("INSERT INTO roles(id,organization_id,key,display_name,system_template) VALUES($1,$2,'TAX_REFRESH_TEST','Synthetic tax role',false)", [id.role, id.org]);
-    await owner.query("INSERT INTO role_permissions(organization_id,role_id,permission_key) SELECT $1,$2,unnest($3::text[])", [id.org, id.role, ["mcp.ledger.read", "payables.read", "payables.manage", "payables.post", "payables.settle", "payables.void", "tax.determinations.override", "ledger.journal.draft", "ledger.journal.post", "ledger.journal.reverse"]]);
+    await owner.query("INSERT INTO role_permissions(organization_id,role_id,permission_key) SELECT $1,$2,unnest($3::text[])", [id.org, id.role, ["mcp.ledger.read", "payables.read", "payables.manage", "payables.post", "payables.settle", "payables.void", "tax.read", "tax.determinations.override", "ledger.journal.draft", "ledger.journal.post", "ledger.journal.reverse"]]);
     await owner.query("INSERT INTO membership_roles(organization_id,membership_id,role_id,assigned_by) VALUES($1,$2,$3,$4)", [id.org, id.member, id.role, id.actor]);
     await owner.query("INSERT INTO legal_entities(id,organization_id,code,display_name,country_code,region_code) VALUES($1,$2,'TAX','Synthetic entity','CA','ON')", [id.entity, id.org]);
     await owner.query("INSERT INTO ledgers(id,organization_id,legal_entity_id,code,display_name,kind,accounting_profile,functional_currency) VALUES($1,$2,$3,'PRIMARY','Synthetic ledger','PRIMARY','CAN_ASPE','CAD')", [id.ledger, id.org, id.entity]);
@@ -95,6 +96,38 @@ run("supplier credit posting and application",()=>{
    } finally {
      await grantPermission("tax.determinations.override");
    }
+ }, 30_000);
+
+ it("approves two saved source-tax lines in one draft version and enforces the review permission", async () => {
+   const sourceNumber = `RST-${randomUUID()}`;
+   const draft = await createBusinessDocumentDraft({
+     context: context(), kind: "SUPPLIER_BILL", sourceNumber, ledgerId: id.ledger, legalEntityId: id.entity,
+     partyAccountId: id.partyAccount, controlAccountCombinationId: id.payableCombination,
+     documentDate: "2025-12-15", accountingDate: "2025-12-15", periodId: id.period, dueOn: "2025-12-31",
+     currency: "CAD", description: "Synthetic insurance invoice", idempotencyKey: randomUUID(),
+     lines: [["382.00", "30.56"], ["100.00", "8.00"]].map(([netAmount, amount], index) => ({
+       description: `Insurance premium ${index + 1}`, accountCombinationId: id.expenseCombination, netAmount,
+       tax: { packKey: "ca.on.hst", category: "EXEMPT", destinationCountry: "CA", destinationRegion: "ON", destinationCity: "Ottawa",
+         registrationId: id.taxRegistration, recoverablePercent: "0",
+         sourceTaxOverride: { ratePercent: "8", amount, jurisdiction: "CA-ON", componentKey: "ON_INSURANCE_RST",
+           effectiveFrom: "2025-01-01", reason: "Tax printed on original invoice", evidenceReference: "Synthetic insurance invoice" } },
+     })),
+   });
+   const command = { context: context(), sourceNumber, sourceDocumentId: draft.document.id, lineNumbers: [1, 2], idempotencyKey: randomUUID() };
+   await owner.query("DELETE FROM role_permissions WHERE organization_id=$1 AND role_id=$2 AND permission_key='tax.determinations.override'", [id.org, id.role]);
+   try {
+     await expect(approveSupplierBillSourceTax(command)).rejects.toMatchObject({ code: "SOURCE_TAX_AUTHORIZATION_REQUIRED" });
+   } finally {
+     await owner.query("INSERT INTO role_permissions(organization_id,role_id,permission_key) VALUES($1,$2,'tax.determinations.override')", [id.org, id.role]);
+   }
+   const [accepted, replay] = await Promise.all([approveSupplierBillSourceTax(command), approveSupplierBillSourceTax(command)]);
+   expect([accepted.idempotentReplay, replay.idempotentReplay].sort()).toEqual([false, true]);
+   expect(replay.document.id).toBe(accepted.document.id);
+   expect(accepted.document).toMatchObject({ status: "DRAFT", version: 2, supersedesSourceDocumentId: draft.document.id,
+     snapshot: { subtotal: "482.00", taxTotal: "38.56", grossTotal: "520.56",
+       lines: ["30.56", "8.00"].map((totalTax) => ({ taxDecision: { status: "APPLIED", totalTax,
+         sourceOverride: { reviewedTreatment: "NONRECOVERABLE", evidenceReference: "Synthetic insurance invoice" } } })) } });
+   await expect(approveSupplierBillSourceTax({ ...command, idempotencyKey: randomUUID() })).rejects.toThrow(/exact current supplier bill draft/);
  }, 30_000);
 
  async function issue(kind: "SUPPLIER_BILL" | "SUPPLIER_CREDIT_NOTE", netAmount: string, currency="CAD", rate="1") {
