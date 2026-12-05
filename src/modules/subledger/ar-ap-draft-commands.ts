@@ -1,6 +1,7 @@
 import "server-only";
 import { assertSourceTaxRoundingEvidence, loadDocumentEvidence } from "./evidence-store";
 import type { PoolClient } from "pg";
+import type { z } from "zod";
 import { evidenceReferencesSchema, type EvidenceReference } from "./evidence-model";
 
 import { withTenantTransaction } from "@/db/transaction";
@@ -11,7 +12,10 @@ import {
   assertWritableOrganization,
 } from "@/modules/workspace/write-policy";
 import {
+  approveSupplierBillSourceTaxSchema,
+  approveSupplierBillSourceTaxSnapshot,
   buildBusinessDocumentSnapshot,
+  businessDocumentSnapshotSchema,
   canonicalHash,
   createBusinessDocumentSchema,
   DOCUMENT_KIND_POLICY,
@@ -370,6 +374,45 @@ export async function editBusinessDocumentDraft(
       idempotencyKey,
       commandHash: fingerprints.current,
       supersedesSourceDocumentId: current.id,
+    });
+    return { document: recordFromRow(row), idempotentReplay: false };
+  });
+}
+
+export async function approveSupplierBillSourceTax(
+  input: z.input<typeof approveSupplierBillSourceTaxSchema> & { context: EditBusinessDocumentCommand["context"] },
+): Promise<DocumentMutationResult> {
+  const { context } = input;
+  assertTenantWritesEnabled(context);
+  const command = approveSupplierBillSourceTaxSchema.parse(withoutContext(input));
+  const { ownerModule, sourceType } = DOCUMENT_KIND_POLICY.SUPPLIER_BILL;
+  const operation = "draft-source-tax-approve";
+  const idempotencyKey = subledgerOperationKey(ownerModule, operation, command.idempotencyKey);
+  const fingerprints = subledgerCommandFingerprints(ownerModule, operation, command);
+
+  return withTenantTransaction(context, async (client) => {
+    await assertWritableOrganization(client, context);
+    await assertPermission(client, context, PERMISSIONS.readTax);
+    await assertPermission(client, context, PERMISSIONS.readPayables);
+    await assertPermission(client, context, PERMISSIONS.managePayables);
+    await assertPermission(client, context, PERMISSIONS.overrideTaxDeterminations);
+    await acquireIdempotencyLock(client, context.organizationId, idempotencyKey);
+    const replay = await findSourceByIdempotency(client, context.organizationId, idempotencyKey);
+    if (replay) {
+      assertIdempotentSource(replay, fingerprints, "DRAFT");
+      return { document: recordFromRow(replay), idempotentReplay: true };
+    }
+
+    const current = await currentSourceDocument(client, context.organizationId, sourceType, command.sourceNumber, true);
+    if (current?.id !== command.sourceDocumentId || current.status !== "DRAFT") {
+      throw new Error("Source tax approval requires the exact current supplier bill draft");
+    }
+    const snapshot = approveSupplierBillSourceTaxSnapshot(businessDocumentSnapshotSchema.parse(current.snapshot), command.lineNumbers);
+    await validateDraftConfiguration(client, context, snapshot);
+    const row = await appendSourceDocument(client, {
+      context, ownerModule, sourceType, sourceNumber: command.sourceNumber, legalEntityId: snapshot.legalEntityId,
+      version: current.version + 1, status: "DRAFT", snapshot, idempotencyKey,
+      commandHash: fingerprints.current, supersedesSourceDocumentId: current.id,
     });
     return { document: recordFromRow(row), idempotentReplay: false };
   });

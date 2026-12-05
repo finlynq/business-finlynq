@@ -112,6 +112,7 @@ async function createBillDraft(
   const line = page.getByRole("group", { name: "Line 1" });
   await line.getByLabel("Description").fill(`${input.description} line`);
   await line.getByLabel("Net amount").fill(input.amount);
+  await line.getByText("Tax details", { exact: true }).click();
   await line.getByRole("combobox", { name: /^Tax treatment/ }).selectOption("OUT_OF_SCOPE");
   await page.getByRole("button", { name: "Save draft" }).click();
 
@@ -520,6 +521,7 @@ test("the demo accountant can issue evidenced CAD invoice rounding and replay it
   const charge = page.getByRole("group", { name: "Line 1" });
   await charge.getByLabel("Description").fill("Original subscription charge");
   await charge.getByLabel("Net amount").fill("68.40");
+  await charge.getByText("Tax details", { exact: true }).click();
   await charge.getByLabel("Match verified invoice tax rounding").check();
   await charge.getByLabel("Printed line tax amount").fill("8.88");
   await charge.getByLabel("Printed tax rate %").fill("13");
@@ -566,7 +568,7 @@ test("the demo accountant can issue evidenced CAD invoice rounding and replay it
   await revokeDemoSession(page);
 });
 
-test("two-line supplier source tax can be reviewed from Exceptions at desktop and narrow widths", async ({ page }) => {
+test("two-line supplier source tax can be approved with one click from Exceptions", async ({ page }) => {
   test.setTimeout(90_000);
   const hasReviewer = process.env.E2E_SOURCE_TAX_REVIEW_ENABLED === "true";
   const billNumber = `BILL-E2E-RST-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
@@ -580,6 +582,8 @@ test("two-line supplier source tax can be reviewed from Exceptions at desktop an
     const line = page.getByRole("group", { name: `Line ${index}`, exact: true });
     await line.getByLabel("Description", { exact: true }).fill(`Ontario insurance premium ${index}`);
     await line.getByLabel("Net amount").fill(net);
+    await expect(line.getByLabel("Recoverable tax %")).toBeHidden();
+    await line.getByText("Tax details", { exact: true }).click();
     await line.getByRole("combobox", { name: "Tax treatment", exact: true }).selectOption("EXEMPT");
     await line.getByLabel("Recoverable tax %").fill("0");
     await line.getByLabel("Preserve tax stated on source document").check();
@@ -597,8 +601,9 @@ test("two-line supplier source tax can be reviewed from Exceptions at desktop an
         const line = page.getByRole("group", { name: `Line ${index}`, exact: true });
         const panel = line.locator(".source-tax-fields");
         const box = (await panel.boundingBox())!;
-        const outer = (await line.boundingBox())!;
-        expect(box.width).toBeGreaterThan(outer.width - 42);
+        const outer = (await line.locator(".subledger-line-tax-grid").boundingBox())!;
+        expect(box.width).toBeGreaterThan(outer.width - 2);
+        expect((await line.getByText("Approval is required before posting.").boundingBox())!.width).toBeGreaterThan(200);
         expect(await panel.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
         for (const fieldLocator of [line.getByLabel("Source tax amount", { exact: true }), line.getByLabel("Jurisdiction", { exact: true }),
           line.getByRole("combobox", { name: "Authorized posting treatment", exact: true })]) {
@@ -614,38 +619,51 @@ test("two-line supplier source tax can be reviewed from Exceptions at desktop an
   await page.getByRole("button", { name: "Save draft" }).click();
   const saved = await savedResponse;
   expect(saved.status(), await saved.text()).toBe(201);
-  expect((await saved.json()).document.snapshot).toMatchObject({ subtotal: "482.00", taxTotal: "38.56", grossTotal: "520.56" });
+  const created = (await saved.json()).document;
+  expect(created.snapshot).toMatchObject({ subtotal: "482.00", taxTotal: "38.56", grossTotal: "520.56" });
   await page.goto("/app/tax?status=review");
-  const exceptionRows = page.getByRole("row").filter({ hasText: billNumber });
-  await expect(exceptionRows).toHaveCount(2);
-  await expect(exceptionRows.first()).toContainText("CAD 520.56");
-  await expect(exceptionRows.first()).toContainText(`${billNumber}.pdf`);
+  const approval = page.getByRole("article", { name: `Bill ${billNumber}` });
+  const approve = approval.getByRole("button", { name: `Approve source tax for bill ${billNumber}` });
+  const evidence = approval.locator(".supplier-tax-evidence");
+  await expect(approval).toHaveCount(1);
+  await expect(approval).toContainText("CAD 520.56");
+  await expect(approval).toContainText("CAD 38.56 source tax · Nonrecoverable · 2 lines");
+  await expect(evidence).toBeHidden();
+  await approval.getByText("Tax evidence", { exact: true }).click();
+  await expect(evidence.getByText(`${billNumber}.pdf`, { exact: true })).toHaveCount(2);
+  await expect(evidence.locator("input, select, textarea")).toHaveCount(0);
+  for (const width of [1504, 390]) {
+    await page.setViewportSize({ width, height: 960 });
+    expect(await approval.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  await approval.getByText("Tax evidence", { exact: true }).click();
+  const approvalPath = "/api/payables/bills/approve-source-tax";
+  const headers = await evidenceRequestHeaders(page);
   if (hasReviewer) {
-    await page.getByRole("link", { name: `Review source tax for ${billNumber}, line 2` }).click();
-    await expect(page.locator("#source-tax-review-2")).toBeFocused();
-    await page.keyboard.press("Tab");
-    const lineTwoTreatment = page.getByRole("group", { name: "Line 2", exact: true }).getByRole("combobox", { name: "Authorized posting treatment" });
-    await expect(lineTwoTreatment).toBeFocused();
-    await expectReviewFieldsToFit();
-    for (const index of [1, 2]) {
-      await page.getByRole("group", { name: `Line ${index}`, exact: true }).getByRole("combobox", { name: "Authorized posting treatment" }).selectOption("NONRECOVERABLE");
-    }
-    await page.route("**/api/payables/bills", (route) => route.fulfill({ status: 409,
-      json: { error: "Your role does not permit source-tax overrides.", code: "SOURCE_TAX_AUTHORIZATION_REQUIRED" },
-    }), { times: 1 });
-    await page.getByRole("button", { name: "Save draft" }).click();
-    await expect(page.locator("#source-tax-review-2").getByRole("alert")).toHaveText(/does not permit source-tax overrides/);
-    await expect(lineTwoTreatment).toHaveValue("NONRECOVERABLE");
-    await expect(page.getByRole("group", { name: "Line 2", exact: true }).getByLabel("Source tax amount")).toHaveValue("8.00");
-    const response = page.waitForResponse((entry) => entry.url().endsWith("/api/payables/bills") && entry.request().method() === "PATCH");
-    await page.getByRole("button", { name: "Save draft" }).click();
+    const response = page.waitForResponse((entry) => entry.url().endsWith(approvalPath) && entry.request().method() === "POST");
+    await approve.click();
     const reviewed = await response;
-    expect(reviewed.status(), await reviewed.text()).toBe(200);
-    expect((await reviewed.json()).document).toMatchObject({ status: "DRAFT", version: 2, snapshot: { grossTotal: "520.56" } });
-    await page.goto("/app/tax?status=review");
-    await expect(exceptionRows).toHaveCount(0);
+    expect(reviewed.status()).toBe(200);
+    const command = reviewed.request().postDataJSON();
+    const replay = await releasePost(page.request, approvalPath, { headers, data: command });
+    expect(replay.status()).toBe(200);
+    const replayed = await replay.json();
+    expect(replayed.idempotentReplay).toBe(true);
+    const accepted = replayed.document;
+    expect(accepted).toMatchObject({ status: "DRAFT", version: 2, snapshot: { subtotal: "482.00", taxTotal: "38.56", grossTotal: "520.56" } });
+    expect(accepted.snapshot.lines.map((line: { taxDecision: { totalTax: string; sourceOverride: { reviewedTreatment: string } } }) =>
+      [line.taxDecision.totalTax, line.taxDecision.sourceOverride.reviewedTreatment])).toEqual([["30.56", "NONRECOVERABLE"], ["8.00", "NONRECOVERABLE"]]);
+    await expect(approval).toHaveCount(0);
+    await expect(page).toHaveURL(/\/app\/tax\?status=review$/);
+    const stale = await releasePost(page.request, approvalPath, { headers, data: { ...command, idempotencyKey: crypto.randomUUID() } });
+    expect(stale.status()).toBe(409);
   } else {
-    await expect(exceptionRows.getByRole("link", { name: /Review source tax/ })).toHaveCount(0);
+    await expect(approve).toHaveCount(0);
+    const deniedApproval = await releasePost(page.request, approvalPath, { headers, data: {
+      sourceNumber: billNumber, sourceDocumentId: created.id, lineNumbers: [1, 2], idempotencyKey: crypto.randomUUID(),
+    } });
+    expect(deniedApproval.status()).toBe(409);
+    expect(await deniedApproval.json()).toMatchObject({ code: "SOURCE_TAX_AUTHORIZATION_REQUIRED" });
     await page.goto(`/app/payables/bills?review=${billNumber}&line=2`);
     const line = page.getByRole("group", { name: "Line 2", exact: true });
     await expect(line.getByRole("combobox", { name: "Authorized posting treatment" })).toBeDisabled();
@@ -659,6 +677,7 @@ test("two-line supplier source tax can be reviewed from Exceptions at desktop an
     expect(await denied.json()).toMatchObject({ code: "SOURCE_TAX_AUTHORIZATION_REQUIRED" });
     await expect(line.getByLabel("Source tax amount")).toHaveValue("8.00");
   }
+  await page.setViewportSize({ width: 1504, height: 960 });
   await revokeDemoSession(page);
 });
 
