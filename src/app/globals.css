@@ -267,6 +267,7 @@ input,select,textarea { width:100%; min-height:44px; padding:9px 11px; border:1p
 .subledger-line { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)) 44px; align-items:end; gap:10px; min-width:0; margin:0; padding:18px 15px 14px; border:1px solid var(--line); border-radius:9px; background:#f9fbfc; }
 .subledger-line legend { padding:0 5px; color:var(--muted); font-size:11px; font-weight:850; text-transform:uppercase; }
 .subledger-line > .source-tax-toggle, .subledger-line > .source-tax-fields { grid-column:1 / -1; }
+.source-tax-toggle > small { grid-column:2; min-width:0; margin-top:0; }
 .subledger-line > .remove-line { grid-column:-2 / -1; grid-row:1; align-self:start; }
 .source-tax-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr)); align-items:start; gap:13px; min-width:0; margin:0; padding:14px; border:1px solid var(--line); border-radius:8px; background:#fff; }
 .source-tax-fields > *, .source-tax-fields label, .source-tax-fields input, .source-tax-fields select { min-width:0; max-width:100%; }
@@ -276,6 +277,21 @@ input,select,textarea { width:100%; min-height:44px; padding:9px 11px; border:1p
 .source-tax-treatment > label { max-width:28rem; }
 .source-tax-treatment .form-footnote, .source-tax-treatment .validation-message { margin:0; overflow-wrap:anywhere; }
 .source-tax-original { min-width:0; overflow-wrap:anywhere; }
+.supplier-tax-approval { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:8px 16px; padding:14px 16px; border-bottom:1px solid var(--line); }
+.supplier-tax-approval h3, .supplier-tax-approval p { margin:0 0 4px; }
+.supplier-tax-approval details { grid-column:1 / -1; overflow-wrap:anywhere; }
+.supplier-tax-approval summary { cursor:pointer; }
+.supplier-tax-approval-action { max-width:14rem; }
+.supplier-tax-evidence { display:grid; gap:8px; margin:8px 0; }
+.supplier-tax-evidence dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr)); gap:8px 16px; margin:0; padding:10px 12px; background:var(--canvas); border:1px solid var(--line); border-radius:8px; }
+.supplier-tax-evidence dt { color:var(--muted); font-size:12px; }
+.supplier-tax-evidence dd { margin:2px 0 0; }
+.supplier-tax-evidence-reference { grid-column:1 / -1; }
+.subledger-line > .subledger-tax-disclosure { grid-column:1 / -1; min-width:0; }
+.subledger-tax-disclosure .disclosure-content { padding:10px; }
+.subledger-line-tax-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr)); gap:10px; align-items:start; }
+.subledger-line-tax-grid > .source-tax-toggle, .subledger-line-tax-grid > .source-tax-fields { grid-column:1 / -1; }
+@media (max-width:580px) { .supplier-tax-approval { grid-template-columns:minmax(0,1fr); } }
 .subledger-kind { margin-top:14px!important; font-size:10px; font-weight:850; letter-spacing:.07em; text-transform:uppercase; }
 .subledger-record { display:flex; flex-direction:column; }.subledger-record dl { flex:1; }
 .record-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:20px; padding-top:16px; border-top:1px solid #e8eef2; }
