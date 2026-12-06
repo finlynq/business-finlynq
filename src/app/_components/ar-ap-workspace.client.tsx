@@ -887,6 +887,14 @@ export function ArApWorkspace({
   const invoiceRounding = canUseInvoiceRounding && documentDraft.lines.some((line) => line.sourceTaxRoundingEnabled)
     ? documentDraft.sourceTaxRoundingInvoice : undefined;
   const documentParty = currentParty(documentEntity, documentDraft.partyAccountId);
+  const postingFields = documentEntity && <>
+    <div className="form-grid form-grid-three">
+      <AccountSelect label={workspace.ownerModule === "receivables" ? "Tax payable account" : "Recoverable, expense, or use-tax payable account"} value={documentDraft.taxAccountCombinationId} accounts={documentEntity.taxAccounts} onChange={(value) => setDocumentDraft((draft) => ({ ...draft, taxAccountCombinationId: value }))} />
+      <AccountSelect label="FX rounding account" value={documentDraft.fxRoundingAccountCombinationId} accounts={documentEntity.roundingAccounts} onChange={(value) => setDocumentDraft((draft) => ({ ...draft, fxRoundingAccountCombinationId: value }))} required={false} />
+      <dl className="field"><dt>Tax jurisdiction</dt><dd>{documentEntity.tax.destinationCountry}-{documentEntity.tax.destinationRegion} · {documentEntity.tax.packKey}</dd></dl>
+    </div>
+    {documentEntity.tax.packKey === "generic.unsupported" && <p className="form-footnote">Standard transactions require tax review until a jurisdiction pack is installed.</p>}
+  </>;
   const preserveFxEligible = businessDraftCanPreserveFx(workspace, documentDraft);
   const settlementEntity = currentEntity(workspace, settlementDraft.legalEntityId);
   const settlementParty = currentParty(settlementEntity, settlementDraft.partyAccountId);
@@ -1536,50 +1544,52 @@ export function ArApWorkspace({
                   </small>
                 </label>
               )}
-              <FxRateSuggestionSelect
-                rates={workspace.fxRates ?? []}
-                transactionCurrency={documentDraft.currency}
-                functionalCurrency={documentEntity.functionalCurrency}
-                asOfDate={documentDraft.accountingDate}
-                current={{
-                  rate: documentDraft.fxRate,
-                  source: documentDraft.fxSource,
-                  effectiveAt: documentDraft.fxEffectiveAt,
-                }}
-                onSelect={(suggestion) => setDocumentDraft((draft) => ({
-                  ...draft,
-                  fxMode: "EXPLICIT",
-                  fxRate: suggestion.rate,
-                  fxSource: suggestion.source,
-                  fxEffectiveAt: suggestion.effectiveAt,
-                }))}
-              />
-              <label className="full-field">
-                <span>FX rate</span>
-                <input inputMode="decimal" value={documentDraft.fxRate} onChange={(event) => setDocumentDraft((draft) => ({ ...draft, fxRate: event.target.value }))} disabled={documentDraft.currency === documentEntity.functionalCurrency || documentDraft.fxMode !== "EXPLICIT"} required={documentDraft.fxMode === "EXPLICIT"} />
-                <small>{documentEntity.functionalCurrency} per {documentDraft.currency}; immutable when saved.</small>
-              </label>
-              <label className="full-field">
-                <span>FX source</span>
-                <input value={documentDraft.fxSource} onChange={(event) => setDocumentDraft((draft) => ({ ...draft, fxSource: event.target.value }))} maxLength={100} disabled={documentDraft.fxMode !== "EXPLICIT"} required={documentDraft.fxMode === "EXPLICIT"} />
-              </label>
-              <label className="full-field">
-                <span>FX effective time</span>
-                {documentDraft.fxMode !== "EXPLICIT"
-                  ? <input value={documentDraft.fxMode === "PRESERVE"
-                      ? "Current frozen evidence"
-                      : "Resolved when saved"} readOnly />
-                  : <input
-                      type="datetime-local"
-                      value={utcDateTimeInput(documentDraft.fxEffectiveAt)}
-                      onChange={(event) => setDocumentDraft((draft) => ({
-                        ...draft,
-                        fxEffectiveAt: utcTimestampFromInput(event.target.value),
-                      }))}
-                      required
-                    />}
-                <small>UTC evidence time; it cannot be after the accounting date.</small>
-              </label>
+              {(documentDraft.kind !== "SUPPLIER_BILL" || documentDraft.currency !== documentEntity.functionalCurrency) && <>
+                <FxRateSuggestionSelect
+                  rates={workspace.fxRates ?? []}
+                  transactionCurrency={documentDraft.currency}
+                  functionalCurrency={documentEntity.functionalCurrency}
+                  asOfDate={documentDraft.accountingDate}
+                  current={{
+                    rate: documentDraft.fxRate,
+                    source: documentDraft.fxSource,
+                    effectiveAt: documentDraft.fxEffectiveAt,
+                  }}
+                  onSelect={(suggestion) => setDocumentDraft((draft) => ({
+                    ...draft,
+                    fxMode: "EXPLICIT",
+                    fxRate: suggestion.rate,
+                    fxSource: suggestion.source,
+                    fxEffectiveAt: suggestion.effectiveAt,
+                  }))}
+                />
+                <label className="full-field">
+                  <span>FX rate</span>
+                  <input inputMode="decimal" value={documentDraft.fxRate} onChange={(event) => setDocumentDraft((draft) => ({ ...draft, fxRate: event.target.value }))} disabled={documentDraft.currency === documentEntity.functionalCurrency || documentDraft.fxMode !== "EXPLICIT"} required={documentDraft.fxMode === "EXPLICIT"} />
+                  <small>{documentEntity.functionalCurrency} per {documentDraft.currency}; immutable when saved.</small>
+                </label>
+                <label className="full-field">
+                  <span>FX source</span>
+                  <input value={documentDraft.fxSource} onChange={(event) => setDocumentDraft((draft) => ({ ...draft, fxSource: event.target.value }))} maxLength={100} disabled={documentDraft.fxMode !== "EXPLICIT"} required={documentDraft.fxMode === "EXPLICIT"} />
+                </label>
+                <label className="full-field">
+                  <span>FX effective time</span>
+                  {documentDraft.fxMode !== "EXPLICIT"
+                    ? <input value={documentDraft.fxMode === "PRESERVE"
+                        ? "Current frozen evidence"
+                        : "Resolved when saved"} readOnly />
+                    : <input
+                        type="datetime-local"
+                        value={utcDateTimeInput(documentDraft.fxEffectiveAt)}
+                        onChange={(event) => setDocumentDraft((draft) => ({
+                          ...draft,
+                          fxEffectiveAt: utcTimestampFromInput(event.target.value),
+                        }))}
+                        required
+                      />}
+                  <small>UTC evidence time; it cannot be after the accounting date.</small>
+                </label>
+              </>}
             </div>
 
             <label className="full-field">
@@ -1620,28 +1630,8 @@ export function ArApWorkspace({
               }))}>＋ Add line</button>
             </div>
             <div className="subledger-lines">
-              {documentDraft.lines.map((line, index) => (
-                <fieldset className="subledger-line" key={line.key}>
-                  <legend>Line {index + 1}</legend>
-                  <label className="full-field subledger-description-field">
-                    <span>Description</span>
-                    <input value={line.description} onChange={(event) => updateLine(line.key, { description: event.target.value })} maxLength={500} required />
-                  </label>
-                  <AccountSelect label={workspace.ownerModule === "receivables" ? "Revenue account" : "Expense / asset account"} value={line.accountCombinationId} accounts={documentEntity.lineAccounts} onChange={(value) => updateLine(line.key, { accountCombinationId: value })} />
-                  {workspace.ownerModule === "payables" && (
-                    <label className="full-field">
-                      <span>Line type</span>
-                      <select value={line.lineType} onChange={(event) => updateLine(line.key, { lineType: event.target.value as "STANDARD" | "ADJUSTMENT" })}>
-                        <option value="STANDARD">Standard charge</option>
-                        <option value="ADJUSTMENT">Adjustment / credit</option>
-                      </select>
-                      <small>Negative amounts require Adjustment / credit and reverse their own tax.</small>
-                    </label>
-                  )}
-                  <label className="full-field">
-                    <span>Net amount</span>
-                    <input inputMode="decimal" value={line.netAmount} onChange={(event) => updateLine(line.key, { netAmount: event.target.value })} placeholder="0.00" required />
-                  </label>
+              {documentDraft.lines.map((line, index) => {
+                const taxDetails = <>
                   <label className="full-field">
                     <span>Tax treatment</span>
                     <select value={line.category} onChange={(event) => updateLine(line.key, { category: event.target.value as TaxCategory })}>
@@ -1674,8 +1664,8 @@ export function ArApWorkspace({
                         });
                       }} />
                       <span>Match verified invoice tax rounding</span>
-                      <small>{invoiceRounding ? "Up to CAD $0.10 in total absolute adjustments for this bill. The original invoice must be attached."
-                        : "Existing rounding review requires tax-review permission and allows one currency minor unit per line."}</small>
+                      {line.sourceTaxRoundingEnabled && <small>{invoiceRounding ? "Attach the original invoice. Total rounding adjustments can be up to CAD $0.10."
+                        : "Rounding review allows one currency minor unit per line and requires tax-review permission."}</small>}
                     </label>
                     {line.sourceTaxRoundingEnabled && <div className="source-tax-fields">
                       <label><span>Printed line tax amount</span><input inputMode="decimal" value={line.sourceTaxAmount} onChange={(event) => updateLine(line.key, { sourceTaxAmount: event.target.value, sourceTaxRoundingReviewed: false })} required /></label>
@@ -1699,7 +1689,7 @@ export function ArApWorkspace({
                       })}
                     />
                     <span>Preserve tax stated on source document</span>
-                    <small>Controlled override. Drafts remain blocked from posting until an authorized recoverability treatment is selected.</small>
+                    {line.sourceTaxOverrideEnabled && <small>Approval is required before posting.</small>}
                   </label>
                   {line.sourceTaxOverrideEnabled && (
                     <div className="source-tax-fields">
@@ -1739,9 +1729,39 @@ export function ArApWorkspace({
                       <label className="full-field"><span>Amount-adjustment evidence</span><input value={line.sourceTaxAdjustmentEvidenceReference} onChange={(event) => updateLine(line.key, { sourceTaxAdjustmentEvidenceReference: event.target.value })} maxLength={200} /></label>
                     </div>
                   )}
-                  <button className="icon-button remove-line" type="button" aria-label={`Remove line ${index + 1}`} onClick={() => setDocumentDraft((draft) => ({ ...draft, lines: draft.lines.filter((candidate) => candidate.key !== line.key) }))} disabled={documentDraft.lines.length === 1}>×</button>
-                </fieldset>
-              ))}
+                </>;
+                return (
+                  <fieldset className="subledger-line" key={line.key}>
+                    <legend>Line {index + 1}</legend>
+                    <label className="full-field subledger-description-field">
+                      <span>Description</span>
+                      <input value={line.description} onChange={(event) => updateLine(line.key, { description: event.target.value })} maxLength={500} required />
+                    </label>
+                    <AccountSelect label={workspace.ownerModule === "receivables" ? "Revenue account" : "Expense / asset account"} value={line.accountCombinationId} accounts={documentEntity.lineAccounts} onChange={(value) => updateLine(line.key, { accountCombinationId: value })} />
+                    {workspace.ownerModule === "payables" && (
+                      <label className="full-field">
+                        <span>Line type</span>
+                        <select value={line.lineType} onChange={(event) => updateLine(line.key, { lineType: event.target.value as "STANDARD" | "ADJUSTMENT" })}>
+                          <option value="STANDARD">Standard charge</option>
+                          <option value="ADJUSTMENT">Adjustment / credit</option>
+                        </select>
+                        <small>Negative amounts require Adjustment / credit and reverse their own tax.</small>
+                      </label>
+                    )}
+                    <label className="full-field">
+                      <span>Net amount</span>
+                      <input inputMode="decimal" value={line.netAmount} onChange={(event) => updateLine(line.key, { netAmount: event.target.value })} placeholder="0.00" required />
+                    </label>
+                    {documentDraft.kind === "SUPPLIER_BILL" ? (
+                      <CompactDisclosure summary="Tax details" className="subledger-tax-disclosure"
+                        defaultOpen={initialTaxReview?.document.id === editingDocument?.id && initialTaxReviewLine === index + 1}>
+                        <div className="subledger-line-tax-grid">{taxDetails}</div>
+                      </CompactDisclosure>
+                    ) : taxDetails}
+                    <button className="icon-button remove-line" type="button" aria-label={`Remove line ${index + 1}`} onClick={() => setDocumentDraft((draft) => ({ ...draft, lines: draft.lines.filter((candidate) => candidate.key !== line.key) }))} disabled={documentDraft.lines.length === 1}>×</button>
+                  </fieldset>
+                );
+              })}
             </div>
 
             {invoiceRounding && <fieldset className="source-tax-fields">
@@ -1776,18 +1796,9 @@ export function ArApWorkspace({
               </label>
             </fieldset>}
 
-            <div className="form-grid form-grid-three">
-              <AccountSelect label={workspace.ownerModule === "receivables" ? "Tax payable account" : "Recoverable, expense, or use-tax payable account"} value={documentDraft.taxAccountCombinationId} accounts={documentEntity.taxAccounts} onChange={(value) => setDocumentDraft((draft) => ({ ...draft, taxAccountCombinationId: value }))} />
-              <AccountSelect label="FX rounding account" value={documentDraft.fxRoundingAccountCombinationId} accounts={documentEntity.roundingAccounts} onChange={(value) => setDocumentDraft((draft) => ({ ...draft, fxRoundingAccountCombinationId: value }))} required={false} />
-              <label className="full-field">
-                <span>Tax jurisdiction</span>
-                <input value={`${documentEntity.tax.destinationCountry}-${documentEntity.tax.destinationRegion} · ${documentEntity.tax.packKey}`} readOnly />
-              </label>
-            </div>
-            <p className="form-footnote">
-              Tax pack {documentEntity.tax.packKey} is snapshotted line by line. FX source and effective time are stored immutably with every version.
-              {documentEntity.tax.packKey === "generic.unsupported" && " Standard transactions remain in manual review until a jurisdiction pack is installed; an evidenced out-of-scope treatment may be recorded explicitly."}
-            </p>
+            {documentDraft.kind === "SUPPLIER_BILL"
+              ? <CompactDisclosure summary="Posting details" className="subledger-tax-disclosure">{postingFields}</CompactDisclosure>
+              : postingFields}
             <div className="form-actions">
               <button className="primary-button" type="submit" disabled={busy || pending}>Save draft</button>
               <button className="secondary-button" type="button" onClick={closePanel}>Cancel</button>

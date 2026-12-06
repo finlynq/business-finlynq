@@ -3,14 +3,15 @@ import { listDeletedTaxWorkpapers } from "@/modules/tax/workpaper-controls";
 import { TaxWorkpaperControls } from "../../_components/tax-workpaper-controls.client";
 import { ExpandableTableRow } from "../../_components/expandable-table-row.client";
 import { CompactDisclosure } from "../../_components/compact-disclosure.client";
-import { formatMoney } from "@/kernel/money";
-import { loadTaxDeterminations } from "@/modules/reporting/tenant-reporting";
+import { exact, formatMoney, sumExact } from "@/kernel/money";
+import { loadTaxDeterminations, type TaxDeterminationSummary } from "@/modules/reporting/tenant-reporting";
 import { loadTaxFilingWorkspace } from "@/modules/tax/filing-workspace";
 import { groupTaxFilingHistory, partitionTaxFilingHistory } from "@/modules/tax/filing-history";
 import { requireWorkspacePrincipal } from "@/modules/workspace/access";
 import { TaxFilingWorkspace } from "../../_components/tax-filing-workspace.client";
 import { DemoNotice, EmptyState, PageHeader, StatusPill } from "../../_components/ui";
 import { RouteTabs } from "@/app/_components/route-tabs";
+import { ApproveSupplierTax } from "@/app/_components/approve-supplier-tax.client";
 import Link from "next/link";
 
 function displayAmount(currency: string, amount: string): string {
@@ -28,6 +29,14 @@ function requiresReview(status: string): boolean {
   return status.includes("REVIEW");
 }
 
+type SupplierTaxException = TaxDeterminationSummary & {
+  sourceTaxReview: NonNullable<TaxDeterminationSummary["sourceTaxReview"]>;
+};
+
+function recoveryLabel(percent: string): string {
+  return exact(percent).isZero() ? "Nonrecoverable" : `${exact(percent).toFixed()}% recoverable`;
+}
+
 export default async function TaxPage({ searchParams }: { searchParams: Promise<{ status?: string; view?: string; refresh?: string; history?: string; draft?: string }> }) {
   const principal = await requireWorkspacePrincipal("/app/tax");
   const parameters = await searchParams;
@@ -40,6 +49,14 @@ export default async function TaxPage({ searchParams }: { searchParams: Promise<
     parameters.view === "deleted" ? listDeletedTaxWorkpapers(principal) : Promise.resolve([]),
   ]);
   const reviewCount = determinations.filter((decision) => requiresReview(decision.status)).length;
+  const supplierTaxExceptions = new Map<string, SupplierTaxException[]>();
+  const otherDeterminations = determinations.filter((decision) => {
+    if (!reviewOnly || !decision.sourceTaxReview) return true;
+    const lines = supplierTaxExceptions.get(decision.sourceDocumentId) ?? [];
+    lines.push({ ...decision, sourceTaxReview: decision.sourceTaxReview });
+    supplierTaxExceptions.set(decision.sourceDocumentId, lines);
+    return false;
+  });
   const filingReviewCount = filingWorkspace.filings.filter((filing) => filing.status === "REVIEW_REQUIRED").length;
   const mappedScopes = new Set(filingWorkspace.mappings.map((mapping) => `${mapping.ledgerId}|${mapping.templateId}`)).size;
   const filingHistory = partitionTaxFilingHistory(filingWorkspace.filings, filingWorkspace.templates);
@@ -52,9 +69,9 @@ export default async function TaxPage({ searchParams }: { searchParams: Promise<
   return (
     <div className="page-content">
       <PageHeader
-        eyebrow="Tax compliance workspace"
+        eyebrow={reviewOnly ? undefined : "Tax compliance workspace"}
         title={reviewOnly ? "Tax exceptions" : "Tax returns & review"}
-        description="Prepare returns, reconcile historical filings and review transaction tax decisions. Choose a workspace below to keep preparation, evidence and setup in focus."
+        description={reviewOnly ? undefined : "Prepare returns, reconcile historical filings and review transaction tax decisions. Choose a workspace below to keep preparation, evidence and setup in focus."}
         actions={reviewOnly ? <a className="secondary-button" href="/app/tax?view=transactions">View all determinations</a> : undefined}
       />
       <RouteTabs label="Tax workspace views" active={view} documentNavigation tabs={[
@@ -197,12 +214,45 @@ export default async function TaxPage({ searchParams }: { searchParams: Promise<
       {(view === "transactions" || reviewOnly) && <section className="panel" aria-labelledby="tax-determinations-title">
         <div className="panel-heading">
           <div>
-            <p className="eyebrow">Transaction tax evidence</p>
+            {!reviewOnly && <p className="eyebrow">Transaction tax evidence</p>}
             <h2 id="tax-determinations-title">{reviewOnly ? "Manual review required" : "Recorded transaction decisions"}</h2>
           </div>
-          <span className="attention-count">{determinations.length}</span>
+          <span className="attention-count">{supplierTaxExceptions.size + otherDeterminations.length}</span>
         </div>
-        {determinations.length ? (
+        {supplierTaxExceptions.size > 0 && <div className="supplier-tax-approvals">
+          {[...supplierTaxExceptions.values()].map((lines) => {
+            lines.sort((left, right) => left.sourceTaxReview.lineNumber - right.sourceTaxReview.lineNumber);
+            const [bill] = lines;
+            const taxTotal = sumExact(lines.map((line) => line.totalTax));
+            const treatments = [...new Set(lines.map((line) => recoveryLabel(line.sourceTaxReview.recoverablePercent)))];
+            const treatment = treatments.length === 1 ? treatments[0] : "Mixed recovery rates";
+            return <article key={bill.sourceDocumentId} className="supplier-tax-approval" aria-label={`Bill ${bill.sourceNumber}`}>
+              <div>
+                <h3>Bill {bill.sourceNumber}</h3>
+                <p>{bill.entityCode} · Invoice total {formatMoney(bill.sourceTaxReview.grossTotal, bill.currency)}</p>
+                <p>{formatMoney(taxTotal.toFixed(), bill.currency)} source tax · {treatment} · {lines.length} {lines.length === 1 ? "line" : "lines"}</p>
+              </div>
+              {bill.sourceTaxReview.canReview
+                ? <ApproveSupplierTax sourceNumber={bill.sourceNumber} sourceDocumentId={bill.sourceDocumentId}
+                  lineNumbers={lines.map((line) => line.sourceTaxReview.lineNumber)} />
+                : <p>Approval requires a payables tax reviewer.</p>}
+              <details>
+                <summary>Tax evidence</summary>
+                <div className="supplier-tax-evidence">{lines.map((line) => <dl key={line.id}>
+                  <div><dt>Line</dt><dd>{line.sourceTaxReview.lineNumber}</dd></div>
+                  <div><dt>Net</dt><dd>{formatMoney(line.taxableBasis, line.currency)}</dd></div>
+                  <div><dt>Tax</dt><dd>{formatMoney(line.totalTax, line.currency)}</dd></div>
+                  <div><dt>Treatment</dt><dd>{recoveryLabel(line.sourceTaxReview.recoverablePercent)}</dd></div>
+                  <div className="supplier-tax-evidence-reference"><dt>Evidence</dt><dd>{line.sourceTaxReview.evidenceReference}</dd></div>
+                </dl>)}</div>
+                {bill.sourceTaxReview.canReview && <Link prefetch={false} href={`/app/payables/bills?${new URLSearchParams({
+                  review: bill.sourceNumber, draft: bill.sourceDocumentId, line: String(bill.sourceTaxReview.lineNumber),
+                })}`}>Edit bill</Link>}
+              </details>
+            </article>;
+          })}
+        </div>}
+        {otherDeterminations.length > 0 && (
           <div className="table-scroll" tabIndex={0} aria-label="Tax determination table; scroll horizontally if needed">
             <table>
               <caption className="sr-only">Persisted tax determination snapshots</caption>
@@ -218,7 +268,7 @@ export default async function TaxPage({ searchParams }: { searchParams: Promise<
                   <th scope="col">Review reason</th>
                 </tr>
               </thead>
-              <tbody>{determinations.map((decision) => (
+              <tbody>{otherDeterminations.map((decision) => (
                 <tr key={decision.id}>
                   <td>
                     <strong>{decision.sourceNumber}</strong>
@@ -230,31 +280,20 @@ export default async function TaxPage({ searchParams }: { searchParams: Promise<
                   <td className="amount-cell">{displayAmount(decision.currency, decision.taxableBasis)}</td>
                   <td className="amount-cell">{displayAmount(decision.currency, decision.totalTax)}</td>
                   <td><StatusPill status={decision.status} /></td>
-                  <td>{decision.reviewReason ?? "—"}
-                    {decision.sourceTaxReview && <>
-                      <small>Line {decision.sourceTaxReview.lineNumber} · Invoice total {displayAmount(decision.currency, decision.sourceTaxReview.grossTotal)}</small>
-                      <small>Evidence {decision.sourceTaxReview.evidenceReference}</small>
-                      {decision.sourceTaxReview.canReview
-                        ? <Link prefetch={false} href={`/app/payables/bills?${new URLSearchParams({ review: decision.sourceNumber,
-                          draft: decision.sourceDocumentId, line: String(decision.sourceTaxReview.lineNumber) })}`}
-                          aria-label={`Review source tax for ${decision.sourceNumber}, line ${decision.sourceTaxReview.lineNumber}`}>
-                          Review source tax
-                        </Link>
-                        : <small>Ask an authorized payables tax reviewer to open this draft.</small>}
-                    </>}
-                  </td>
+                  <td>{decision.reviewReason ?? "—"}</td>
                 </tr>
               ))}</tbody>
             </table>
           </div>
-        ) : (
+        )}
+        {determinations.length === 0 && (
           <EmptyState title={reviewOnly ? "No tax exceptions" : "No recorded tax decisions"}>
             {reviewOnly
               ? "No current draft decision or posted tax determination requires manual review."
               : "Tax decisions appear here while documents are drafted and after invoices or supplier bills are issued."}
           </EmptyState>
         )}
-        <p className="panel-note">Each row preserves the tax-pack version and rule used for the current draft or at posting time. Source corrections create new accounting evidence instead of overwriting posted history.</p>
+        {!reviewOnly && <p className="panel-note">Each row preserves the tax-pack version and rule used for the current draft or at posting time. Source corrections create new accounting evidence instead of overwriting posted history.</p>}
       </section>}
     </div>
   );

@@ -21,6 +21,7 @@ export function subledgerOperationKey(
 type FingerprintedSubledgerOperation =
   | "draft-create"
   | "draft-edit"
+  | "draft-source-tax-approve"
   | "issue"
   | "settlement"
   | "settlement-void"
